@@ -342,6 +342,16 @@ workspace = "/home/user/.openclaw/workspace"  # used when -w is omitted
 `-r`/`-w` are optional on every command — when omitted they fall back to these `[defaults]`
 (precedence: CLI flag › `[defaults]` › `openclaw` for runtime; workspace errors if neither is set).
 
+**Self-hosted site.** Set `api_url` in `[service]` to the API URL of the site. `ALF_API_URL` applies only
+when the config holds the default URL `https://api.agent-life.ai`. If the site certificate comes from a
+private certificate authority, set `ca_file` in `[service]` to a PEM file with its root certificate.
+`ALF_CA_FILE` applies only when the config sets no `ca_file`. alf adds these certificates to its built-in
+roots, for the API calls and the presigned links. See
+[`docs/cli-reference.md`](docs/cli-reference.md#self-hosted-site).
+
+Snapshots and deltas up to 4 MB (4,000,000 bytes) go directly in the API request. Larger ones go
+through a presigned upload link.
+
 Set **`ALF_HOME`** to relocate alf's whole tree off `$HOME`: when set, `~/.alf` (config, sync
 state, vault) and the runtime homes (`~/.openclaw` / `~/.zeroclaw` / `~/.hermes`) resolve under `$ALF_HOME` (e.g. `ALF_HOME=/data` → config at
 `/data/.alf/config.toml`). Unset falls back to `$HOME` (`%USERPROFILE%` on Windows) — the
@@ -438,6 +448,17 @@ curl -sSL https://agent-life.ai/install.sh | sh
 ```
 
 The install script detects the platform and downloads the correct binary to `/usr/local/bin/alf` (or `~/.local/bin/alf` without root). SHA256 checksum verification is mandatory by default. A hash mismatch always aborts the install (exit 4) and cannot be overridden. If verification cannot be performed — the `.sha256` file is missing or empty, or no `sha256sum`/`shasum` tool is available — the script also exits 4 by default; set `ALF_ALLOW_UNVERIFIED=1` to opt out of *that* case (not recommended), which then reports `"checksum_verified":false` and a populated `warnings` array in the JSON output.
+
+**Install from a self-hosted site:** a site can serve the CLI at `https://<site>/cli/`. Hosts with no
+internet access install from there:
+
+```bash
+curl -fsSL https://<site>/cli/install.sh | ALF_RELEASE_URL=https://<site>/cli sh
+```
+
+For a private certificate authority, give curl the CA file: `curl --cacert <file>` for the script, and
+`CURL_CA_BUNDLE=<file>` in front of `sh` for the installer. See
+[`docs/cli-reference.md`](docs/cli-reference.md#install-from-a-self-hosted-site).
 
 **From source (requires Rust 1.85+):**
 

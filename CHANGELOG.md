@@ -1,3 +1,29 @@
+## [Unreleased]
+
+### Added
+
+- **`ca_file` setting for a private certificate authority.** `ca_file` in the `[service]`
+  section of `~/.alf/config.toml`, or the `ALF_CA_FILE` environment variable, names a PEM file
+  with more root certificates. alf adds them to its built-in roots. They apply to the API calls
+  and to the presigned upload and download links. A `ca_file` in the config file wins.
+  `ALF_CA_FILE` applies only when the file sets none, and an empty value is ignored. A missing
+  or unreadable file, or a file with no valid certificate, is an error that names the file.
+
+### Changed
+
+- **The direct upload limit is now 4 MB.** `alf sync` sends a snapshot or a delta of up to
+  4 MB (4,000,000 bytes) directly in the API request. A larger body goes through a presigned
+  upload link. Before, the limit was 6 MB (6,000,000 bytes).
+
+### Documentation
+
+- `docs/cli-reference.md` and `README.md` describe the use with a self-hosted site: `api_url`
+  and `ALF_API_URL` (the environment variable applies only when the config holds the default
+  URL), `ca_file` and `ALF_CA_FILE`, and the install from the site with `ALF_RELEASE_URL`,
+  also with a private certificate authority (`curl --cacert`, `CURL_CA_BUNDLE`).
+- `docs/cli-reference.md` and `docs/alf-mcp-server-user-manual.md` state the 4 MB direct
+  upload limit.
+
 ## [1.1.1] — 2026-08-16
 
 ### Fixed

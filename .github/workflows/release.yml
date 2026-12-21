@@ -116,7 +116,7 @@ jobs:
             bin_name: alf-darwin-amd64
             use_cross: false
           # macOS Apple Silicon
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             bin_name: alf-darwin-arm64
             use_cross: false

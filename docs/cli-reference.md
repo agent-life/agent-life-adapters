@@ -45,7 +45,8 @@ tracked agent in `~/.alf/state/`.
 | `ALF_HUMAN` | `1` switches stdout from JSON to human-readable text (same as `--human`). |
 | `ALF_AGENT` | Agent alias-or-id used when `--agent` is omitted (see [Agent selection](#agent-selection)). |
 | `ALF_API_KEY` | API key, used when `service.api_key` is absent from `~/.alf/config.toml`. |
-| `ALF_API_URL` | Service URL fallback, used when `service.api_url` is absent from `~/.alf/config.toml` (a URL in the config file wins). |
+| `ALF_API_URL` | Service URL fallback. It applies only when `~/.alf/config.toml` holds the default URL `https://api.agent-life.ai`, that is, when the file sets no `service.api_url` or sets the default. Any other URL in the file wins. See [Self-hosted site](#self-hosted-site). |
+| `ALF_CA_FILE` | PEM file with more root certificates, used when `~/.alf/config.toml` sets no `service.ca_file` (a `ca_file` in the config file wins). An empty value is ignored. See [Self-hosted site](#self-hosted-site). |
 | `ALF_VAULT_KEY` | Default env var name for a base64 vault key (see [Vault key flags](#vault-key-flags)). |
 
 ## Runtime and workspace defaults
@@ -366,6 +367,8 @@ The branching is driven by exactly two inputs: `last_synced_sequence` from `~/.a
 **Credentials (Layer 4) sync incrementally.** Each delta carries credentials added/changed/removed since the last sync (diffed by credential `id`), so a credential added with `alf vault add` propagates on the next sync — not only at snapshot time.
 
 **Tracked-file changes re-snapshot.** Arbitrary files added via [`alf add`](#alf-add) are opaque bytes the delta format can't carry, so when a tracked file (or the include list / sync log) changes, `alf sync` uploads a fresh full snapshot — a non-destructive rollover at the current sequence (prior history retained for point-in-time restore). Memory-only syncs still push efficient deltas. See [how_alf_syncs.md](how_alf_syncs.md) §6.1.
+
+**Upload size.** alf sends a snapshot or a delta of up to 4 MB (4,000,000 bytes) in the API request. A larger one goes through a presigned upload link.
 
 ### Usage
 
@@ -1097,6 +1100,7 @@ Errors without a matching class keep the two-field shape.
     [service]
     api_url = "https://api.agent-life.ai"  # API endpoint
     api_key = ""                            # Set via `alf login`
+    # ca_file = "/etc/alf/site-ca.pem"      # Optional: more root certificates (PEM)
 
     [defaults]
     runtime = "openclaw"                    # Default --runtime value
@@ -1118,13 +1122,28 @@ Errors without a matching class keep the two-field shape.
 | `ALF_HOME` | CLI | Override the home base for `~/.alf` and the runtime homes (see [Environment variables](#environment-variables)) |
 | `ALF_AGENT` | CLI | Agent alias-or-id when `--agent` is omitted |
 | `ALF_API_KEY` | CLI | API key fallback when `service.api_key` is unset |
-| `ALF_API_URL` | CLI | Service URL fallback when `service.api_url` is unset |
+| `ALF_API_URL` | CLI | Service URL fallback when `service.api_url` holds the default URL or is unset |
+| `ALF_CA_FILE` | CLI | PEM file with more root certificates when `service.ca_file` is unset |
 | `ALF_VAULT_KEY` | CLI | Base64 vault key (default env var for [Vault key flags](#vault-key-flags)) |
 | `ALF_INSTALL_DIR` | install.sh | Override install directory |
 | `ALF_VERSION` | install.sh | Pin to a specific release tag |
-| `ALF_RELEASE_URL` | install.sh | Override GitHub release base URL (for testing) |
+| `ALF_RELEASE_URL` | install.sh | Override GitHub release base URL, for example to install from a self-hosted site (see [Install from a self-hosted site](#install-from-a-self-hosted-site)) |
 | `ALF_BACKUP_URL` | install.sh | Override backup base URL (for testing) |
 | `ALF_QUIET` | install.sh | Set to `1` to suppress stderr progress |
+
+### Self-hosted site
+
+A self-hosted site runs the service on your own hosts. Point alf at the API of the site in `~/.alf/config.toml`:
+
+    [service]
+    api_url = "https://api.site.example.com"
+    ca_file = "/etc/alf/site-ca.pem"   # only for a private certificate authority
+
+- `api_url` sets the service URL. `ALF_API_URL` applies only when the config holds the default URL `https://api.agent-life.ai`. This is the case when the file sets no `api_url`, or sets the default. Any other `api_url` in the file wins. An empty `ALF_API_URL` is ignored.
+- `ca_file` names a PEM file with one or more root certificates. Set it when the certificate of the site comes from a private certificate authority. alf adds these certificates to its built-in roots. They apply to the API calls and to the presigned upload and download links. `ALF_CA_FILE` applies only when the file sets no `ca_file`. A `ca_file` in the file wins. An empty `ALF_CA_FILE` is ignored.
+- If the CA file is missing, cannot be read, or holds no valid certificate, each command that calls the service fails. The error names the file.
+
+A snapshot or a delta above 4 MB goes through a presigned link (see [alf sync](#alf-sync)). The agent host must therefore reach the host name in the presigned links too, not only the API host.
 
 ---
 
@@ -1137,6 +1156,29 @@ The install script outputs JSON to stdout on completion:
     {"ok":true,"version":"v1.1.0","installed_version":"alf 1.1.0","path":"/usr/local/bin/alf","checksum_verified":true}
 
 Exit codes: 0 success, 2 unsupported platform, 3 download failed, 4 checksum mismatch, 5 post-install verification failed.
+
+### Install from a self-hosted site
+
+A self-hosted site can serve the CLI and `install.sh` at `https://<site>/cli/`. Install from there on a host with no internet access:
+
+    curl -fsSL https://<site>/cli/install.sh | ALF_RELEASE_URL=https://<site>/cli sh
+
+With `ALF_RELEASE_URL` set, the installer reads these URLs under that base:
+
+| URL | Content |
+|---|---|
+| `<base>/repos/agent-life/agent-life-adapters/releases/latest` | JSON with the `tag_name` of the release. The installer skips this call when `ALF_VERSION` is set. |
+| `<base>/releases/download/<tag>/<file>` | The binary for the platform, for example `alf-linux-amd64` |
+| `<base>/releases/download/<tag>/<file>.sha256` | The SHA-256 checksum of the binary |
+
+The installer checks the checksum as for a normal install. If the site does not answer, the installer tries the backup at `https://agent-life.ai/releases/latest/`. With no internet access, this also fails, and the install stops with an error.
+
+For a site certificate from a private certificate authority, give the CA file to curl both times:
+
+    curl --cacert /etc/alf/site-ca.pem -fsSL https://<site>/cli/install.sh \
+      | CURL_CA_BUNDLE=/etc/alf/site-ca.pem ALF_RELEASE_URL=https://<site>/cli sh
+
+`--cacert` applies to the download of `install.sh`. `CURL_CA_BUNDLE` applies to the curl calls in the installer. It replaces the default CA bundle of curl, so the file must hold the site CA. Then set `ca_file` for alf itself (see [Self-hosted site](#self-hosted-site)).
 
 ---
 

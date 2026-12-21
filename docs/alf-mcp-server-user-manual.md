@@ -389,7 +389,7 @@ Three lock levels; agents only ever observe the outcomes described here.
 
 ## 8. Limits and troubleshooting
 
-**Size and transport limits.** 64 MiB per raw file; 256 MiB raw tree total; archives ≤ 6 MB upload directly, larger ones via presigned URLs (transparent).
+**Size and transport limits.** 64 MiB per raw file; 256 MiB raw tree total; archives ≤ 4 MB (4,000,000 bytes) upload directly, larger ones via presigned URLs (transparent).
 
 **The recovery cases in plain language** (full detail: `alf_docs("recovery")` / [how_alf_syncs.md](how_alf_syncs.md)):
 - **E3 (fork):** first sync, but the agent already exists in the cloud. Watch loop parks `sync_first_sync_conflict`; a human decides (usually `force-first-sync`).

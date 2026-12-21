@@ -55,6 +55,11 @@ pub struct ServiceConfig {
 
     #[serde(default)]
     pub api_key: String,
+
+    /// PEM file with more root certificates, for a service whose certificate
+    /// comes from a private certificate authority. The built-in roots stay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
 }
 
 /// Default values for CLI flags.
@@ -80,6 +85,7 @@ impl Default for ServiceConfig {
         Self {
             api_url: default_api_url(),
             api_key: String::new(),
+            ca_file: None,
         }
     }
 }
@@ -177,6 +183,16 @@ impl Config {
             if let Ok(url) = std::env::var("ALF_API_URL") {
                 if !url.is_empty() {
                     config.service.api_url = url;
+                }
+            }
+        }
+
+        // The same rule for the CA file: ALF_CA_FILE applies only when the
+        // file sets no `[service] ca_file`.
+        if config.service.ca_file.is_none() {
+            if let Ok(ca_file) = std::env::var("ALF_CA_FILE") {
+                if !ca_file.is_empty() {
+                    config.service.ca_file = Some(ca_file);
                 }
             }
         }
@@ -371,6 +387,7 @@ mod tests {
             service: ServiceConfig {
                 api_url: "https://custom.api.example.com".into(),
                 api_key: "sk-test-12345".into(),
+                ca_file: Some("/etc/alf/site-ca.pem".into()),
             },
             defaults: DefaultsConfig {
                 runtime: "zeroclaw".into(),
@@ -389,6 +406,7 @@ mod tests {
         let _lock = HOME_LOCK.lock().unwrap();
         std::env::remove_var("ALF_API_KEY");
         std::env::remove_var("ALF_API_URL");
+        std::env::remove_var("ALF_CA_FILE");
 
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("nonexistent.toml");
@@ -476,6 +494,45 @@ mod tests {
         let config = Config::load_from(&path).unwrap();
         std::env::remove_var("ALF_API_URL");
         assert_eq!(config.service.api_url, "https://custom.example");
+    }
+
+    #[test]
+    fn ca_file_env_fallback_and_file_precedence() {
+        let _lock = HOME_LOCK.lock().unwrap();
+
+        let dir = TempDir::new().unwrap();
+        // A real PEM file: a parallel test that builds a client from the
+        // loaded config still succeeds while the env var is set.
+        let env_ca = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/test-ca.pem");
+
+        // File without ca_file → ALF_CA_FILE fills it in.
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[service]\napi_key = \"my-key\"\n").unwrap();
+        std::env::set_var("ALF_CA_FILE", env_ca);
+        let from_env = Config::load_from(&path).unwrap();
+
+        // File with ca_file wins over the env var.
+        let explicit = dir.path().join("config-explicit.toml");
+        fs::write(&explicit, "[service]\nca_file = \"/etc/alf/site-ca.pem\"\n").unwrap();
+        let from_file = Config::load_from(&explicit).unwrap();
+
+        // An empty env var is ignored.
+        std::env::set_var("ALF_CA_FILE", "");
+        let empty_env = Config::load_from(&path).unwrap();
+        std::env::remove_var("ALF_CA_FILE");
+
+        assert_eq!(from_env.service.ca_file.as_deref(), Some(env_ca));
+        assert_eq!(
+            from_file.service.ca_file.as_deref(),
+            Some("/etc/alf/site-ca.pem")
+        );
+        assert_eq!(empty_env.service.ca_file, None);
+    }
+
+    #[test]
+    fn ca_file_not_serialized_when_unset() {
+        let toml_str = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!toml_str.contains("ca_file"), "{toml_str}");
     }
 
     #[test]

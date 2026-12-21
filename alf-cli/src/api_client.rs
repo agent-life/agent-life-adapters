@@ -1,13 +1,14 @@
 //! Typed HTTP client for the agent-life sync service API.
 //!
 //! All methods use `reqwest::blocking` — the CLI is synchronous.
-//! Size-aware upload: ≤6 MB uses the direct path, >6 MB uses presigned URLs.
+//! Size-aware upload: ≤4 MB uses the direct path, >4 MB uses presigned URLs.
 
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use reqwest::StatusCode;
 use serde::Deserialize;
+use std::path::Path;
 use uuid::Uuid;
 
 use crate::config::Config;
@@ -16,7 +17,14 @@ use crate::config::Config;
 // Size threshold for direct vs presigned upload
 // ---------------------------------------------------------------------------
 
-const DIRECT_UPLOAD_LIMIT: usize = 6_000_000; // 6 MB
+// API Gateway refuses a binary body above about 4.7 MB with 413, because it
+// sends the body to Lambda as base64. 4 MB keeps a margin below that.
+const DIRECT_UPLOAD_LIMIT: usize = 4_000_000; // 4 MB
+
+/// True when a body of `len` bytes goes on the direct path (snapshots and deltas).
+fn uses_direct_upload(len: usize) -> bool {
+    len <= DIRECT_UPLOAD_LIMIT
+}
 
 // ---------------------------------------------------------------------------
 // Response types — aligned with the service API contract
@@ -195,10 +203,20 @@ impl ApiClient {
                  or set the key in ~/.alf/config.toml"
             );
         }
-        let http = Client::builder()
-            .timeout(timeout)
+        // `[service] ca_file` adds roots to the built-in ones. The same client
+        // makes the presigned uploads and downloads, so they trust them too.
+        let mut builder = Client::builder().timeout(timeout);
+        if let Some(ca_file) = &config.service.ca_file {
+            for cert in load_ca_file(Path::new(ca_file))? {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let http = builder
             .build()
-            .context("failed to build HTTP client")?;
+            .with_context(|| match &config.service.ca_file {
+                Some(ca_file) => format!("failed to build HTTP client with CA file {ca_file}"),
+                None => "failed to build HTTP client".to_string(),
+            })?;
 
         Ok(Self {
             api_url: config.service.api_url.trim_end_matches('/').to_string(),
@@ -316,9 +334,9 @@ impl ApiClient {
 
     // ── Snapshot upload ───────────────────────────────────────────
 
-    /// Upload a full snapshot. Uses direct PUT for ≤6 MB, presigned for larger.
+    /// Upload a full snapshot. Uses direct PUT for ≤4 MB, presigned for larger.
     pub fn upload_snapshot(&self, agent_id: Uuid, data: &[u8]) -> Result<SnapshotUploadResponse> {
-        if data.len() <= DIRECT_UPLOAD_LIMIT {
+        if uses_direct_upload(data.len()) {
             self.upload_snapshot_direct(agent_id, data)
         } else {
             self.upload_snapshot_presigned(agent_id, data)
@@ -461,7 +479,7 @@ impl ApiClient {
 
     // ── Delta push ────────────────────────────────────────────────
 
-    /// Push a delta. Uses direct POST for ≤6 MB, presigned for larger.
+    /// Push a delta. Uses direct POST for ≤4 MB, presigned for larger.
     ///
     /// Returns `Err` with a descriptive message on 409 conflict — the caller
     /// should tell the user to pull first.
@@ -471,7 +489,7 @@ impl ApiClient {
         base_sequence: u64,
         data: &[u8],
     ) -> Result<DeltaUploadResponse> {
-        if data.len() <= DIRECT_UPLOAD_LIMIT {
+        if uses_direct_upload(data.len()) {
             self.push_delta_direct(agent_id, base_sequence, data)
         } else {
             self.push_delta_presigned(agent_id, base_sequence, data)
@@ -624,6 +642,19 @@ impl ApiClient {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Read the root certificates of the PEM file at `[service] ca_file`.
+/// An unreadable file, or a file with no certificate, is an error.
+fn load_ca_file(path: &Path) -> Result<Vec<reqwest::Certificate>> {
+    let pem = std::fs::read(path)
+        .with_context(|| format!("failed to read CA file {}", path.display()))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem)
+        .with_context(|| format!("failed to parse CA file {}", path.display()))?;
+    if certs.is_empty() {
+        bail!("CA file {} holds no PEM certificate", path.display());
+    }
+    Ok(certs)
+}
+
 /// Check that a response has the expected status code.
 /// Consumes the response on error to include the body in the message.
 fn check_status(
@@ -665,6 +696,7 @@ mod tests {
             service: ServiceConfig {
                 api_url: "https://api.test.example.com".into(),
                 api_key: "alf_test_key_123".into(),
+                ca_file: None,
             },
             defaults: DefaultsConfig::default(),
             agents: Vec::new(),
@@ -676,6 +708,7 @@ mod tests {
             service: ServiceConfig {
                 api_url: "https://api.test.example.com".into(),
                 api_key: "".into(),
+                ca_file: None,
             },
             defaults: DefaultsConfig::default(),
             agents: Vec::new(),
@@ -700,6 +733,59 @@ mod tests {
         config.service.api_url = "https://api.example.com/v1/".into();
         let client = ApiClient::from_config(&config).unwrap();
         assert_eq!(client.api_url, "https://api.example.com/v1");
+    }
+
+    #[test]
+    fn direct_upload_limit_is_4_000_000_bytes() {
+        assert!(uses_direct_upload(4_000_000));
+        assert!(!uses_direct_upload(4_000_001));
+    }
+
+    const TEST_CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/test-ca.pem");
+
+    #[test]
+    fn ca_file_valid_pem_loads() {
+        assert_eq!(load_ca_file(Path::new(TEST_CA)).unwrap().len(), 1);
+        let mut config = config_with_key();
+        config.service.ca_file = Some(TEST_CA.into());
+        assert!(ApiClient::from_config(&config).is_ok());
+    }
+
+    #[test]
+    fn ca_file_missing_is_an_error_that_names_the_path() {
+        let mut config = config_with_key();
+        config.service.ca_file = Some("/nonexistent/alf-site-ca.pem".into());
+        let err = ApiClient::from_config(&config).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("/nonexistent/alf-site-ca.pem"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn ca_file_without_a_valid_certificate_is_an_error_that_names_the_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        // No PEM certificate block at all.
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "not a certificate\n").unwrap();
+        // A certificate block whose content is not a certificate.
+        let junk = dir.path().join("junk.pem");
+        std::fs::write(
+            &junk,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+
+        for path in [empty, junk] {
+            let mut config = config_with_key();
+            config.service.ca_file = Some(path.display().to_string());
+            let err = ApiClient::from_config(&config).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(&path.display().to_string()),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]

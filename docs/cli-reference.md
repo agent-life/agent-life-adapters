@@ -4,7 +4,7 @@
 > Agent-optimized: every command documents its JSON output schema,
 > error codes, and common workflows.
 >
-> Version: 1.1.1 | Updated: 2026-08-16
+> Version: 1.2.0 | Updated: 2026-12-21
 > HTML: <https://agent-life.ai/docs/cli>
 > Markdown: <https://agent-life.ai/docs/cli.md>
 
@@ -143,7 +143,7 @@ The `workspace.source` field in the output reports which method was used: `"flag
 
     {
       "ok": true,
-      "version": "1.1.1",
+      "version": "1.2.0",
       "runtime": "openclaw",
       "ready_to_sync": true,
       "workspace": {

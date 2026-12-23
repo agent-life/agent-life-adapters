@@ -22,6 +22,7 @@ pub mod archive;
 pub mod chunk;
 pub mod credentials;
 pub mod crypto;
+pub mod curation;
 pub mod delta;
 pub mod extract;
 pub mod fs_atomic;
@@ -50,6 +51,7 @@ pub use crypto::{
     decrypt_record, encrypt_payload, Algorithm, CryptoError, EncryptedBlob, VaultKey, VaultPayload,
     VAULT_PAYLOAD_VERSION,
 };
+pub use curation::{content_hash, Edit, EditResult, Layer, Operation, Outcome};
 pub use delta::{
     apply_delta, apply_deltas, compute_delta, diff_credentials, diff_principals, identity_changed,
     CredentialsDiff, PrincipalsDiff,
@@ -67,5 +69,7 @@ pub use partition::{PartitionAssigner, PartitionReader, PartitionWriter};
 pub use paths::{agent_vault_path, home_dir, legacy_vault_path};
 pub use principals::*;
 pub use rebuild::{rebuild_snapshot, replace_memory_records};
-pub use reconcile::{reconcile, ReconcileOutcome, ReconcileStats};
+pub use reconcile::{
+    reconcile, reconcile_with_hints, ReconcileOutcome, ReconcileStats, UpdateHint,
+};
 pub use validation::*;

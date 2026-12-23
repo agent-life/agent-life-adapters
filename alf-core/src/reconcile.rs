@@ -48,6 +48,12 @@
 //! degrades to today's positional behaviour for whatever the earlier passes
 //! could not place — never worse.
 //!
+//! [`reconcile_with_hints`] runs one more pass before P0. A caller that just
+//! wrote an update into the live store knows which record it changed, so it
+//! passes the record id and the hash of the new content. The pair gets the same
+//! output as in P2, also when the heading or the whole text changed. A hint that
+//! matches nothing has no effect.
+//!
 //! Deferred, behind this exact seam: a similarity pass (between P2 and P3),
 //! supersession emission (`status: superseded` + `supersedes`), and a
 //! cross-file move pass. A section moved to another file is a `Delete` +
@@ -60,12 +66,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use uuid::Uuid;
 
+use crate::curation::content_hash;
 use crate::ids::{sha256_hex, ALF_ID_NAMESPACE};
 use crate::memory::MemoryRecord;
 
 /// Counters describing how [`reconcile`] placed the fresh records.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReconcileStats {
+    /// Records paired by an [`UpdateHint`]: clean updates.
+    pub hint_matched: usize,
     /// P0 + P1: unchanged records carried verbatim — they produce no delta
     /// entries at all.
     pub carried: usize,
@@ -95,10 +104,30 @@ pub struct ReconcileOutcome {
     pub stats: ReconcileStats,
 }
 
+/// Tells [`reconcile_with_hints`] that an edit changed the content of a known
+/// record (specification Section 6.5, an update in the layer `memory`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateHint {
+    /// The id of the record in the previous base.
+    pub id: Uuid,
+    /// The [`content_hash`] of the record as the store holds it after the write.
+    pub written_hash: String,
+}
+
 /// Match freshly extracted records (`curr`) against the previous synced base
 /// (`prev`), carrying record identity forward. See the module docs for the
 /// pass table and guarantees.
 pub fn reconcile(prev: &[MemoryRecord], curr: Vec<MemoryRecord>) -> ReconcileOutcome {
+    reconcile_with_hints(prev, curr, &[])
+}
+
+/// [`reconcile`], with one hint for each update that was just written into the
+/// live store. A hinted record keeps its id and its temporal anchors.
+pub fn reconcile_with_hints(
+    prev: &[MemoryRecord],
+    curr: Vec<MemoryRecord>,
+    hints: &[UpdateHint],
+) -> ReconcileOutcome {
     let mut stats = ReconcileStats::default();
     let n = curr.len();
     let mut out: Vec<Option<MemoryRecord>> = vec![None; n];
@@ -108,6 +137,45 @@ pub fn reconcile(prev: &[MemoryRecord], curr: Vec<MemoryRecord>) -> ReconcileOut
     let prev_scopes: Vec<String> = prev.iter().map(scope_key).collect();
     let curr_scopes: Vec<String> = curr.iter().map(scope_key).collect();
 
+    // ── Hints: updates that the caller wrote into the live store ──
+    // Runs first: a hint is a fact, and the passes below only infer. Without
+    // this order, an exact duplicate of the old or the new text could take the
+    // id of the edited record.
+    if !hints.is_empty() {
+        let curr_hashes: Vec<String> = curr.iter().map(|c| content_hash(&c.content)).collect();
+        for hint in hints {
+            let Some(pi) = (0..prev.len()).find(|&pi| !prev_used[pi] && prev[pi].id == hint.id)
+            else {
+                continue;
+            };
+            // The base already holds the new text: the record did not change.
+            if content_hash(&prev[pi].content) == hint.written_hash {
+                continue;
+            }
+            // Several records can hold the new text. Prefer the same id, then
+            // a record that does not continue another base record.
+            let candidate = (0..n)
+                .filter(|&ci| {
+                    !curr_done[ci]
+                        && curr_hashes[ci] == hint.written_hash
+                        && (curr[ci].id == hint.id || curr_scopes[ci] == prev_scopes[pi])
+                })
+                .min_by_key(|&ci| {
+                    let c = &curr[ci];
+                    let continues_other = prev
+                        .iter()
+                        .any(|p| p.id == c.id && p.content.trim_end() == c.content.trim_end());
+                    (c.id != hint.id, continues_other)
+                });
+            if let Some(ci) = candidate {
+                out[ci] = Some(carry_anchors(&prev[pi], &curr[ci]));
+                prev_used[pi] = true;
+                curr_done[ci] = true;
+                stats.hint_matched += 1;
+            }
+        }
+    }
+
     // ── P0: identical record continuation (global; id AND content equal) ──
     // Consumes unchanged records of stable-id stores before content matching
     // can cross-pair duplicates (two sessions with identical text must keep
@@ -115,12 +183,18 @@ pub fn reconcile(prev: &[MemoryRecord], curr: Vec<MemoryRecord>) -> ReconcileOut
     {
         let mut by_id_content: HashMap<(Uuid, &str), VecDeque<usize>> = HashMap::new();
         for (pi, r) in prev.iter().enumerate() {
+            if prev_used[pi] {
+                continue;
+            }
             by_id_content
                 .entry((r.id, r.content.trim_end()))
                 .or_default()
                 .push_back(pi);
         }
         for (ci, c) in curr.iter().enumerate() {
+            if curr_done[ci] {
+                continue;
+            }
             if let Some(queue) = by_id_content.get_mut(&(c.id, c.content.trim_end())) {
                 if let Some(pi) = queue.pop_front() {
                     out[ci] = Some(carry_identity(&prev[pi], &curr[ci]));
@@ -191,11 +265,7 @@ pub fn reconcile(prev: &[MemoryRecord], curr: Vec<MemoryRecord>) -> ReconcileOut
             let Some(h) = heading_key(c) else { continue };
             if let Some(queue) = by_scope_heading.get_mut(&(curr_scopes[ci].as_str(), h)) {
                 if let Some(pi) = queue.pop_front() {
-                    let mut rec = c.clone();
-                    rec.id = prev[pi].id;
-                    rec.temporal.created_at = prev[pi].temporal.created_at;
-                    rec.temporal.observed_at = prev[pi].temporal.observed_at;
-                    out[ci] = Some(rec);
+                    out[ci] = Some(carry_anchors(&prev[pi], c));
                     prev_used[pi] = true;
                     curr_done[ci] = true;
                     stats.heading_matched += 1;
@@ -300,6 +370,16 @@ fn carry_identity(prev: &MemoryRecord, curr: &MemoryRecord) -> MemoryRecord {
     rec.temporal.observed_at = prev.temporal.observed_at;
     rec.temporal.updated_at = prev.temporal.updated_at;
     rec.raw_source_format = prev.raw_source_format.clone();
+    rec
+}
+
+/// Output for a pair whose content changed: take `curr`, but keep the `id` and
+/// the `created_at` / `observed_at` anchors of `prev`.
+fn carry_anchors(prev: &MemoryRecord, curr: &MemoryRecord) -> MemoryRecord {
+    let mut rec = curr.clone();
+    rec.id = prev.id;
+    rec.temporal.created_at = prev.temporal.created_at;
+    rec.temporal.observed_at = prev.temporal.observed_at;
     rec
 }
 
@@ -1189,5 +1269,144 @@ mod tests {
         let again = reconcile(&prev, out.records.clone());
         assert_eq!(again.records, out.records);
         assert!(!again.rewritten);
+    }
+
+    // ── hints for applied updates ─────────────────────────────────────────
+
+    /// A section with its content-addressed birth id, as an adapter extracts it.
+    fn extracted(f: &str, heading: &str, content: &str, occurrence: u32, day: u32) -> MemoryRecord {
+        let agent = Uuid::from_u128(0xA6E27);
+        let id = memory_record_id(&TEST_NS, agent, f, content, occurrence);
+        section(id, f, Some(heading), content, ts(day), ts(day))
+    }
+
+    fn hint(record: &MemoryRecord, new_content: &str) -> UpdateHint {
+        UpdateHint {
+            id: record.id,
+            written_hash: content_hash(new_content),
+        }
+    }
+
+    #[test]
+    fn hint_keeps_id_of_completely_changed_record() {
+        let f = "MEMORY.md";
+        let prev = vec![
+            extracted(f, "A", "## A\none", 0, 1),
+            extracted(f, "B", "## B\ntwo", 0, 2),
+        ];
+        let curr = vec![
+            extracted(f, "New", "## New\nother text\n", 0, 9),
+            extracted(f, "B", "## B\ntwo", 0, 9),
+        ];
+
+        // Without the hint: a new record, as before.
+        let plain = reconcile(&prev, curr.clone());
+        assert_ne!(plain.records[0].id, prev[0].id);
+        assert_eq!((plain.stats.created, plain.stats.deleted), (1, 1));
+
+        let out = reconcile_with_hints(&prev, curr, &[hint(&prev[0], "## New\nother text")]);
+        assert_eq!(out.records[0].id, prev[0].id);
+        assert_eq!(out.records[0].content, "## New\nother text\n");
+        assert_eq!(
+            out.records[0].temporal.created_at,
+            prev[0].temporal.created_at
+        );
+        assert_eq!(out.records[0].temporal.updated_at, Some(ts(9)));
+        assert_eq!(out.stats.hint_matched, 1);
+        assert_eq!((out.stats.created, out.stats.deleted), (0, 0));
+
+        let delta = compute_delta(&prev, &out.records);
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].operation, DeltaOperation::Update);
+    }
+
+    #[test]
+    fn hint_with_no_match_changes_nothing() {
+        let f = "MEMORY.md";
+        let prev = vec![
+            extracted(f, "A", "## A\none", 0, 1),
+            extracted(f, "B", "## B\ntwo", 0, 2),
+        ];
+        let curr = vec![
+            extracted(f, "A", "## A\nnew", 0, 9),
+            extracted(f, "B", "## B\ntwo", 0, 9),
+            // The new text of the second hint, but in another file.
+            extracted("OTHER.md", "C", "## C\nthree", 0, 9),
+        ];
+        let plain = reconcile(&prev, curr.clone());
+        let hints = [
+            // The base does not hold this record.
+            UpdateHint {
+                id: Uuid::from_u128(0xDEAD),
+                written_hash: content_hash("## A\nnew"),
+            },
+            // The file of the record does not hold this text.
+            hint(&prev[1], "## C\nthree"),
+            // The base already holds this text.
+            hint(&prev[1], "## B\ntwo"),
+        ];
+        let out = reconcile_with_hints(&prev, curr, &hints);
+        assert_eq!(out.records, plain.records);
+        assert_eq!(out.stats, plain.stats);
+    }
+
+    #[test]
+    fn hint_wins_over_duplicate_of_old_text() {
+        // Two equal sections. The edit changes the first one, so the second one
+        // is now extracted with the birth id of the first.
+        let f = "MEMORY.md";
+        let prev = vec![
+            extracted(f, "A", "## A\none", 0, 1),
+            extracted(f, "A", "## A\none", 1, 2),
+        ];
+        let curr = vec![
+            extracted(f, "New", "## New\ntext", 0, 9),
+            extracted(f, "A", "## A\none", 0, 9),
+        ];
+        let out = reconcile_with_hints(&prev, curr, &[hint(&prev[0], "## New\ntext")]);
+        assert_eq!(out.records[0].id, prev[0].id);
+        assert_eq!(out.records[1], prev[1]);
+    }
+
+    #[test]
+    fn hint_wins_when_duplicate_of_new_text_is_deleted() {
+        // One sync merges two records: A gets the text of B, and B is deleted.
+        let f = "MEMORY.md";
+        let prev = vec![
+            extracted(f, "A", "## A\none", 0, 1),
+            extracted(f, "B", "## B\ntwo", 0, 2),
+        ];
+        let curr = vec![extracted(f, "B", "## B\ntwo", 0, 9)];
+        let out = reconcile_with_hints(&prev, curr, &[hint(&prev[0], "## B\ntwo")]);
+        assert_eq!(out.records[0].id, prev[0].id);
+        assert_eq!(out.stats.deleted, 1);
+    }
+
+    #[test]
+    fn hint_prefers_the_row_with_its_id() {
+        // Row 1 gets the text that row 2 already holds. Row 2 comes first.
+        let (id1, id2) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let prev = vec![row(id2, "same", Some("s2")), row(id1, "old", Some("s1"))];
+        let curr = vec![row(id2, "same", Some("s2")), row(id1, "same", Some("s1"))];
+        let out = reconcile_with_hints(&prev, curr.clone(), &[hint(&prev[1], "same")]);
+        assert_eq!(out.records, curr);
+        assert_eq!(out.stats.hint_matched, 1);
+    }
+
+    #[test]
+    fn hint_leaves_unchanged_duplicate_of_new_text() {
+        // A gets the text of B, and B stays: both records keep their ids.
+        let f = "MEMORY.md";
+        let prev = vec![
+            extracted(f, "B", "## B\ntwo", 0, 1),
+            extracted(f, "A", "## A\none", 0, 2),
+        ];
+        let curr = vec![
+            extracted(f, "B", "## B\ntwo", 0, 9),
+            extracted(f, "B", "## B\ntwo", 1, 9),
+        ];
+        let out = reconcile_with_hints(&prev, curr, &[hint(&prev[1], "## B\ntwo")]);
+        assert_eq!(out.records[0], prev[0]);
+        assert_eq!(out.records[1].id, prev[1].id);
     }
 }

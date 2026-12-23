@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::crypto::VaultKey;
+use crate::curation::{Edit, EditResult};
 
 // ---------------------------------------------------------------------------
 // Export / Import reports
@@ -516,6 +517,22 @@ pub trait Adapter {
         verify_archive_agent(alf_file, alf_agent_id)?;
         self.import_with_options(alf_file, &binding.workspace, options)
     }
+
+    /// Apply approved edits to the live store of one agent (specification
+    /// Section 6.5). Returns one result for each edit.
+    ///
+    /// Default: every edit fails, because the adapter does not support edits.
+    fn apply_edits(
+        &self,
+        _binding: &AgentBinding,
+        _alf_agent_id: Uuid,
+        edits: &[Edit],
+    ) -> Result<Vec<EditResult>> {
+        Ok(edits
+            .iter()
+            .map(|e| EditResult::failed(e.id, "this runtime does not apply edits"))
+            .collect())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -775,6 +792,36 @@ mod tests {
         adapter
             .import_agent(binding, uuid(12), &alf, ImportOptions::default())
             .expect("matching archive must import");
+    }
+
+    #[test]
+    fn default_apply_edits_fails_every_edit() {
+        use crate::curation::{Layer, Operation};
+
+        let tmp = TempDir::new().unwrap();
+        let adapter = DummyAdapter { name: "test" };
+        let binding = adapter.discover_agents(tmp.path()).unwrap().remove(0);
+        let edit = |n| Edit {
+            id: uuid(n),
+            layer: Layer::Memory,
+            operation: Operation::Create,
+            target_key: None,
+            content: Some("text".into()),
+            content_hash: None,
+            base_hash: None,
+            note_for: None,
+        };
+        let results = adapter
+            .apply_edits(&binding, uuid(9), &[edit(1), edit(2)])
+            .unwrap();
+        let reason = "this runtime does not apply edits";
+        assert_eq!(
+            results,
+            vec![
+                EditResult::failed(uuid(1), reason),
+                EditResult::failed(uuid(2), reason),
+            ]
+        );
     }
 
     #[test]

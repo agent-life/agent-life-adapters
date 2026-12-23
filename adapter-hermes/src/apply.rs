@@ -285,7 +285,7 @@ impl<'a> Store<'a> {
     fn write(&self, path: &str, current: Option<&str>, new: &str) -> Result<Option<Outcome>> {
         let deferred = |reason| Ok(Some(Outcome::Deferred { reason }));
         // Hermes takes no lock for `SOUL.md`.
-        let _lock = if path == SOUL {
+        let lock = if path == SOUL {
             None
         } else {
             match self.lock(path)? {
@@ -293,15 +293,20 @@ impl<'a> Store<'a> {
                 None => return deferred(format!("Hermes writes {path} at this moment")),
             }
         };
-        if !replace_if_unchanged(self.home, path, current, new)? {
+        let replaced = replace_if_unchanged(self.home, path, current, new);
+        if let Some(lock) = &lock {
+            // A program that alf starts at this moment inherits the open file, and
+            // closing it here would not end the lock.
+            FileExt::unlock(lock)?;
+        }
+        if !replaced? {
             return deferred(format!("{path} changed while alf applied the edits"));
         }
         Ok(None)
     }
 
     /// The lock that Hermes holds while it reads and writes the file: `flock` on
-    /// `<file>.lock`. The lock ends with the returned file. `None`: Hermes holds
-    /// it. Like Hermes, alf does not remove the lock file.
+    /// `<file>.lock`. `None`: Hermes holds it. Like Hermes, alf does not remove the lock file.
     fn lock(&self, path: &str) -> Result<Option<File>> {
         let name = format!("{path}.lock");
         check_target(self.home, &name)?;

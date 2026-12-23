@@ -47,7 +47,7 @@ const RUNTIME: &str = "openclaw";
 
 /// Ordered source-handler table. First match wins, so specific patterns come
 /// before the catch-all. Every memory file flows through exactly one row.
-static SOURCE_HANDLERS: &[SourceHandler] = &[
+pub(crate) static SOURCE_HANDLERS: &[SourceHandler] = &[
     // Root curated knowledge file. Split by heading so each topic is its own record.
     SourceHandler {
         pattern: "MEMORY.md",
@@ -226,29 +226,9 @@ fn extract_tags_and_confidence(
 // File → MemoryRecord conversion
 // ---------------------------------------------------------------------------
 
-/// Parse a single memory file into `MemoryRecord` values.
-///
-/// `relative_path`: workspace-relative (e.g., `"memory/2026-01-15.md"`)
-/// `content`: file contents
-/// `file_mtime`: last modification time of the file
-/// `agent_id`: the agent's UUID
-pub(crate) fn parse_memory_file(
-    relative_path: &str,
-    content: &str,
-    file_mtime: DateTime<Utc>,
-    agent_id: Uuid,
-) -> Vec<MemoryRecord> {
-    let Some(handler) = dispatch(SOURCE_HANDLERS, relative_path) else {
-        // No handler matches this location → no structured record.
-        return Vec::new();
-    };
-
-    let memory_type = handler.memory_type.clone();
-    let namespace = handler.namespace.to_string();
-    let extraction_method = classify_extraction_method(relative_path);
-    let daily_date = parse_daily_date(relative_path);
-
-    let sections = match handler.chunking {
+/// Split the text of one memory file into the sections that become records.
+pub(crate) fn split_file(chunking: ChunkingStrategy, content: &str) -> Vec<MarkdownSection> {
+    match chunking {
         ChunkingStrategy::OneRecordPerFile => {
             // Entire file as one section.
             if content.trim().is_empty() {
@@ -271,28 +251,61 @@ pub(crate) fn parse_memory_file(
         ChunkingStrategy::FileListingOnly => {
             unreachable!("FileListingOnly is owned by enumerate (WP3), not the memory parser")
         }
+    }
+}
+
+/// The record ids of the sections of one file, in order.
+///
+/// Birth ids are a pure function of the file: occurrence counts duplicate
+/// contents over the FULL section list, in order (never a filtered subset),
+/// so two exports of the same bytes always mint the same ids. Keys are
+/// trailing-whitespace-trimmed to match the id derivation — see
+/// `alf_core::ids::memory_record_id`.
+pub(crate) fn record_ids(
+    agent_id: Uuid,
+    relative_path: &str,
+    sections: &[MarkdownSection],
+) -> Vec<Uuid> {
+    let mut occurrences: HashMap<&str, u32> = HashMap::new();
+    sections
+        .iter()
+        .map(|section| {
+            let occ = occurrences
+                .entry(section.content.trim_end())
+                .and_modify(|c| *c += 1)
+                .or_insert(0);
+            record_id(agent_id, relative_path, &section.content, *occ)
+        })
+        .collect()
+}
+
+/// Parse a single memory file into `MemoryRecord` values.
+///
+/// `relative_path`: workspace-relative (e.g., `"memory/2026-01-15.md"`)
+/// `content`: file contents
+/// `file_mtime`: last modification time of the file
+/// `agent_id`: the agent's UUID
+pub(crate) fn parse_memory_file(
+    relative_path: &str,
+    content: &str,
+    file_mtime: DateTime<Utc>,
+    agent_id: Uuid,
+) -> Vec<MemoryRecord> {
+    let Some(handler) = dispatch(SOURCE_HANDLERS, relative_path) else {
+        // No handler matches this location → no structured record.
+        return Vec::new();
     };
+
+    let memory_type = handler.memory_type.clone();
+    let namespace = handler.namespace.to_string();
+    let extraction_method = classify_extraction_method(relative_path);
+    let daily_date = parse_daily_date(relative_path);
+
+    let sections = split_file(handler.chunking, content);
 
     let file_category = namespace.as_str();
 
-    // Birth ids are a pure function of the file: occurrence counts duplicate
-    // contents over the FULL section list, in order (never a filtered subset),
-    // so two exports of the same bytes always mint the same ids. Keys are
-    // trailing-whitespace-trimmed to match the id derivation — see
-    // `alf_core::ids::memory_record_id`.
-    let ids: Vec<Uuid> = {
-        let mut occurrences: HashMap<&str, u32> = HashMap::new();
-        sections
-            .iter()
-            .map(|section| {
-                let occ = occurrences
-                    .entry(section.content.trim_end())
-                    .and_modify(|c| *c += 1)
-                    .or_insert(0);
-                record_id(agent_id, relative_path, &section.content, *occ)
-            })
-            .collect()
-    };
+    let ids = record_ids(agent_id, relative_path, &sections);
 
     sections
         .into_iter()
@@ -376,13 +389,27 @@ pub(crate) fn parse_memory_file(
 /// Reads `MEMORY.md` (at workspace root) and all `*.md` files under `memory/`.
 pub fn collect_all_memory(workspace: &Path, agent_id: Uuid) -> Result<Vec<MemoryRecord>> {
     let mut records = Vec::new();
+    for (relative, content, mtime) in read_memory_files(workspace)? {
+        records.extend(parse_memory_file(&relative, &content, mtime, agent_id));
+    }
+
+    // Sort by created_at ascending
+    records.sort_by_key(|r| r.temporal.created_at);
+
+    Ok(records)
+}
+
+/// Read the memory files of the workspace: relative path, text, and last
+/// modification time.
+pub(crate) fn read_memory_files(workspace: &Path) -> Result<Vec<(String, String, DateTime<Utc>)>> {
+    let mut files = Vec::new();
 
     // 1. MEMORY.md at workspace root
     let memory_md = workspace.join("MEMORY.md");
     if memory_md.is_file() {
         let content = fs::read_to_string(&memory_md).context("Failed to read MEMORY.md")?;
         let mtime = file_mtime(&memory_md);
-        records.extend(parse_memory_file("MEMORY.md", &content, mtime, agent_id));
+        files.push(("MEMORY.md".to_string(), content, mtime));
     }
 
     // 2. memory/ directory
@@ -410,14 +437,11 @@ pub fn collect_all_memory(workspace: &Path, agent_id: Uuid) -> Result<Vec<Memory
             let content =
                 fs::read_to_string(path).with_context(|| format!("Failed to read {relative}"))?;
             let mtime = file_mtime(path);
-            records.extend(parse_memory_file(&relative, &content, mtime, agent_id));
+            files.push((relative, content, mtime));
         }
     }
 
-    // Sort by created_at ascending
-    records.sort_by_key(|r| r.temporal.created_at);
-
-    Ok(records)
+    Ok(files)
 }
 
 /// Get the last-modified time of a file, falling back to now on error.

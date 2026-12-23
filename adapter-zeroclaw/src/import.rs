@@ -719,6 +719,39 @@ mod tests {
         assert_eq!(n, 1, "the agent slice was restored into brain.db");
     }
 
+    /// The same round trip for the bare ZeroClaw install, whose `config.toml`
+    /// has no `[memory]` section.
+    #[test]
+    fn round_trip_sqlite_workspace_without_memory_section() {
+        isolate_home();
+        let (dir, root) = create_zeroclaw_home("schema_version = 4\n", &[]);
+        create_test_db(&root);
+
+        let alf_file = dir.path().join("export.alf");
+        let first = export::export(&root, &alf_file).unwrap();
+        assert_eq!(first.memory_records, 1);
+
+        let target = TempDir::new().unwrap();
+        let target_ws = target.path().join("install");
+        let report = import(&alf_file, &target_ws, None, RestoreMode::Total, false).unwrap();
+        assert_eq!(report.memory_records, 1);
+
+        let conn = Connection::open(target_ws.join("data/memory/brain.db")).unwrap();
+        let content: String = conn
+            .query_row(
+                "SELECT content FROM memories WHERE agent_id=?1 AND key='pref_lang'",
+                [A_ID],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "User prefers Rust.");
+        drop(conn);
+
+        // The restored workspace exports the same record again.
+        let again = export::export(&target_ws, &target.path().join("again.alf")).unwrap();
+        assert_eq!(again.memory_records, 1);
+    }
+
     #[test]
     fn import_creates_workspace_dirs() {
         isolate_home();

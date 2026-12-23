@@ -434,7 +434,7 @@ fn quarter_end(year: i32, quarter: u32) -> NaiveDate {
 // Config + record helpers (shared by export and dry-run)
 // ---------------------------------------------------------------------------
 
-fn load_config(home: &Path) -> Result<HermesConfig> {
+pub(crate) fn load_config(home: &Path) -> Result<HermesConfig> {
     Ok(config_parser::parse_config(&home.join("config.yaml"))?.unwrap_or_default())
 }
 

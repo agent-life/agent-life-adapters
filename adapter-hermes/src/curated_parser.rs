@@ -36,33 +36,42 @@ pub fn collect_curated_memory(
         return Ok(Vec::new());
     }
     let content = fs::read_to_string(&path)?;
-    if content.trim().is_empty() {
-        return Ok(Vec::new());
-    }
     let mtime = file_mtime(&path);
 
     let entries = split_entries(&content);
-    let mut records = Vec::with_capacity(entries.len());
-    // Occurrence disambiguates byte-identical entries (WP4.1 §8.5): two
-    // identical curated lines would otherwise hash to one content-derived id
-    // and `compute_delta`'s map would silently drop one. Occurrence 0 keeps the
-    // historical id, so the common (distinct-entry) case never churns.
+    let ids = record_ids(&entries);
+    Ok(entries
+        .iter()
+        .zip(ids)
+        .enumerate()
+        .map(|(idx, (entry, id))| make_record(entry, idx, id, agent_id, runtime_version, mtime))
+        .collect())
+}
+
+/// The record ID of each entry of one file.
+///
+/// Content-derived: stable across re-exports of an unchanged entry,
+/// reorder-proof. Occurrence disambiguates byte-identical entries: two identical
+/// curated lines would otherwise hash to one content-derived id and
+/// `compute_delta`'s map would silently drop one. Occurrence 0 keeps the
+/// historical id, so the common (distinct-entry) case never churns.
+pub(crate) fn record_ids(entries: &[String]) -> Vec<Uuid> {
     let mut occurrences: HashMap<&str, u32> = HashMap::new();
-    for (idx, entry) in entries.iter().enumerate() {
-        let occ = occurrences
-            .entry(entry.as_str())
-            .and_modify(|c| *c += 1)
-            .or_insert(0);
-        records.push(make_record(
-            entry,
-            idx,
-            *occ,
-            agent_id,
-            runtime_version,
-            mtime,
-        ));
-    }
-    Ok(records)
+    entries
+        .iter()
+        .map(|entry| {
+            let occurrence = occurrences
+                .entry(entry.as_str())
+                .and_modify(|c| *c += 1)
+                .or_insert(0);
+            let id_name = if *occurrence == 0 {
+                format!("hermes-curated:{entry}")
+            } else {
+                format!("hermes-curated:{entry}:{occurrence}")
+            };
+            Uuid::new_v5(&alf_core::ids::ALF_ID_NAMESPACE, id_name.as_bytes())
+        })
+        .collect()
 }
 
 /// Split curated content into entries.
@@ -70,7 +79,10 @@ pub fn collect_curated_memory(
 /// Primary delimiter is `§`. If the file has no `§`, fall back to H2 (`## `)
 /// sections; if it has neither, the whole file is one entry. Blank entries are
 /// dropped.
-fn split_entries(content: &str) -> Vec<String> {
+pub(crate) fn split_entries(content: &str) -> Vec<String> {
+    if content.trim().is_empty() {
+        return Vec::new();
+    }
     if content.contains('§') {
         return content
             .split('§')
@@ -106,21 +118,11 @@ fn split_h2(content: &str) -> Vec<String> {
 fn make_record(
     entry: &str,
     entry_index: usize,
-    occurrence: u32,
+    id: Uuid,
     agent_id: Uuid,
     runtime_version: Option<&str>,
     mtime: DateTime<Utc>,
 ) -> MemoryRecord {
-    // Content-derived id (D2): stable across re-exports of an unchanged entry,
-    // reorder-proof. Occurrence disambiguates true duplicates (§8.5); the first
-    // occurrence keeps the historical id string so distinct entries never churn.
-    let id_name = if occurrence == 0 {
-        format!("hermes-curated:{entry}")
-    } else {
-        format!("hermes-curated:{entry}:{occurrence}")
-    };
-    let id = Uuid::new_v5(&alf_core::ids::ALF_ID_NAMESPACE, id_name.as_bytes());
-
     MemoryRecord {
         id,
         agent_id,

@@ -12,8 +12,8 @@ use std::sync::OnceLock;
 use adapter_hermes::HermesAdapter;
 use alf_core::reconcile::{reconcile_with_hints, UpdateHint};
 use alf_core::{
-    content_hash, Adapter, AgentBinding, AlfReader, Edit, Layer, MemoryRecord, MemoryType,
-    Operation, Outcome,
+    compute_delta, content_hash, Adapter, AgentBinding, AlfReader, DeltaOperation, Edit, Layer,
+    MemoryRecord, MemoryType, Operation, Outcome,
 };
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
@@ -364,7 +364,7 @@ fn other_bytes_stay() {
             "\n one\n\n§\n  two \n§\n\n§\nfour § 4\n§\nfive\n\n",
         ),
         (
-            5,
+            4,
             "5",
             "\n one\n\n§\n  two \n§\n\n§\nthree\r\nx\r\n§\r\nfour § 4\n§\n5\n\n",
             "\n one\n\n§\n  two \n§\n\n§\nthree\r\nx\r\n§\r\nfour § 4\n\n",
@@ -420,37 +420,104 @@ fn create_in_a_missing_or_empty_file() {
     assert_eq!(home.text(MEMORY), "## One\n\ntext");
 }
 
-/// The export also splits at a separator inside a line, and at the level-2
-/// headings of a file with no separator. Hermes does not.
+/// Without a separator, the export splits the file at its level-2 headings.
+/// Hermes reads one entry.
 #[test]
-fn a_record_that_is_no_whole_entry_is_refused() {
-    // The start of `MEMORY.md` on a hosted agent.
-    let home = Home::with_memory("# Memory\n\n§ Add one `§`\nentry per fact.\n§\nA fact.");
-    let records = home.export().records;
-    assert_eq!(records.len(), 4);
-    for record in &records[..3] {
-        for edit in [update(record, "new"), delete(record)] {
-            let reason = home.refuse_reason(edit);
-            assert!(reason.contains("only a part of an entry"), "{reason}");
-        }
-    }
-    home.apply_one(update(&records[3], "A new fact."), MEMORY);
-    home.apply_one(create("Another fact."), MEMORY);
-    assert_eq!(
-        home.text(MEMORY),
-        "# Memory\n\n§ Add one `§`\nentry per fact.\n§\nA new fact.\n§\nAnother fact."
-    );
-
-    let home = Home::with_memory("## A\n\none\n\n## B\n\ntwo\n");
+fn a_file_that_splits_at_headings_is_refused() {
+    let home = Home::with_memory("## A\n\none § 1\n\n## B\n\ntwo\n");
     let records = home.export().records;
     assert_eq!(records.len(), 2);
     for edit in [update(&records[0], "## A\n\nnew"), delete(&records[1])] {
         let reason = home.refuse_reason(edit);
         assert!(reason.contains("only a part of an entry"), "{reason}");
     }
-    // A separator would make one record of the two.
+    // The first separator would make one record of the two.
     let reason = home.refuse_reason(create("three"));
-    assert!(reason.contains("level-2 heading"), "{reason}");
+    assert!(reason.contains("level-2 headings"), "{reason}");
+
+    // The agent adds an entry: now the file has a separator.
+    home.write(MEMORY, "## A\n\none § 1\n\n## B\n\ntwo\n§\nthree");
+    let records = home.export().records;
+    assert_eq!(records.len(), 2);
+    home.apply_one(create("four"), MEMORY);
+    home.apply_one(update(&records[0], "one"), MEMORY);
+    assert_eq!(home.text(MEMORY), "one\n§\nthree\n§\nfour");
+}
+
+/// The first `MEMORY.md` of a hosted agent. It names the separator in its text.
+const HOSTED_SEED: &str = "\
+# Memory
+
+§ This is your curated long-term memory. Keep it small and high-signal \u{2014} it is
+loaded into your context every session, so distil rather than dump. Add one `§`
+entry per durable fact about your human, your work, and lessons learned. Raw
+session history is kept separately by Hermes; this file is the distilled
+essence. Sync it with `alf sync` (see `ALF.md`) whenever you change it.
+";
+
+#[test]
+fn the_seed_of_a_hosted_agent_is_one_record() {
+    let home = Home::with_memory(HOSTED_SEED);
+    let records = home.export().records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].content, HOSTED_SEED.trim_end());
+
+    home.apply_one(create("A fact."), MEMORY);
+    let new = "# Memory\n\nAdd one `§` entry for each fact.";
+    home.apply_one(update(&home.export().records[0], new), MEMORY);
+    assert_eq!(home.text(MEMORY), format!("{new}\n§\nA fact.\n"));
+    home.apply_one(delete(&home.export().records[0]), MEMORY);
+    assert_eq!(home.text(MEMORY), "A fact.\n");
+}
+
+/// An archive of an alf that split at each U+00A7: its import gives the file
+/// back, and the next sync replaces only the records that it split wrongly.
+#[test]
+fn an_archive_with_the_old_split() {
+    let text = format!("{}\n§\nA fact.\n§\nA rule.", HOSTED_SEED.trim_end());
+    let home = Home::with_memory(&text);
+    let exported = home.export().records;
+    let old: Vec<MemoryRecord> = text
+        .split('§')
+        .map(str::trim)
+        .enumerate()
+        .map(|(index, entry)| MemoryRecord {
+            id: Uuid::new_v5(
+                &alf_core::ids::ALF_ID_NAMESPACE,
+                format!("hermes-curated:{entry}").as_bytes(),
+            ),
+            content: entry.to_string(),
+            raw_source_format: Some(serde_json::json!({"store": "memory", "entry_index": index})),
+            ..exported[0].clone()
+        })
+        .collect();
+    assert_eq!((old.len(), exported.len()), (5, 3));
+
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("old.alf");
+    HermesAdapter
+        .export_agent(&home.binding(), AGENT, &archive)
+        .unwrap();
+    let bytes = alf_core::replace_memory_records(&fs::read(&archive).unwrap(), &old).unwrap();
+    fs::write(&archive, bytes).unwrap();
+    let restored = Home::new(&[]);
+    HermesAdapter.import(&archive, &restored.path).unwrap();
+    assert_eq!(restored.text(MEMORY), text);
+
+    let new = reconcile_with_hints(&old, restored.export().records, &[]).records;
+    let delta: Vec<_> = compute_delta(&old, &new)
+        .into_iter()
+        .map(|entry| (entry.operation, entry.record.id))
+        .collect();
+    let mut expected = vec![(DeltaOperation::Create, exported[0].id)];
+    expected.extend(old[..3].iter().map(|r| (DeltaOperation::Delete, r.id)));
+    assert_eq!(delta.len(), expected.len());
+    for entry in &expected {
+        assert!(delta.contains(entry), "{entry:?}");
+    }
+    // The next sync after that one sends nothing.
+    let again = reconcile_with_hints(&new, restored.export().records, &[]).records;
+    assert!(compute_delta(&new, &again).is_empty());
 }
 
 #[test]
@@ -461,7 +528,9 @@ fn text_that_one_entry_cannot_hold() {
         ("", "the edit has no text"),
         (" \n", "the edit has no text"),
         ("one\n§\ntwo", "U+00A7"),
-        ("see § 4", "U+00A7"),
+        ("one\r\n§\r\ntwo", "U+00A7"),
+        ("one\n§", "U+00A7"),
+        ("§\ntwo", "U+00A7"),
         ("§", "U+00A7"),
     ] {
         for edit in [update(record, text), create(text)] {
@@ -469,6 +538,11 @@ fn text_that_one_entry_cannot_hold() {
             assert!(reason.contains(expected), "{reason}");
         }
     }
+
+    // Inside a line, U+00A7 is text.
+    home.apply_one(update(record, "§ 1, see § 4\n§ 2 and §"), MEMORY);
+    home.apply_one(create("Read § 5."), MEMORY);
+    assert_eq!(home.export().records[3].content, "Read § 5.");
 
     // The only entry of a file: the export reads one record for each heading.
     let headings = "## A\n\none\n\n## B\n\ntwo";

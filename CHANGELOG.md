@@ -1,3 +1,13 @@
+## [Unreleased]
+
+### Changed
+
+- **Hermes `MEMORY.md` splits into entries as Hermes reads them.** An entry ends only at a `§`
+  on a line of its own. Before, `alf` also split at a `§` inside a line, so it could store one
+  entry as several records. If your file has such an entry, the next `alf sync` replaces those
+  records with one record. The other entries and the file itself do not change. A file with no
+  `§` on a line of its own still splits at its `## ` headings.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added

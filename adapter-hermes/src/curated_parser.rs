@@ -1,7 +1,8 @@
 //! Parse Hermes curated memory (`memories/MEMORY.md`) into ALF records.
 //!
 //! Hermes's curated store is a tiny, capped, continuously-rewritten file whose
-//! entries are separated by `§` (U+00A7), multiline allowed. Each entry becomes
+//! entries are separated by `§` (U+00A7) on a line of its own, multiline allowed.
+//! A `§` inside a line is text of the entry. Each entry becomes
 //! one semantic `MemoryRecord` in the `curated` namespace. IDs are
 //! **content-derived UUIDv5** (D2): an unchanged entry re-exports with the same
 //! id, so `compute_delta` sees no churn, and an edit reads as delete+create.
@@ -10,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
 use anyhow::Result;
@@ -22,6 +24,10 @@ use alf_core::{
 
 const RUNTIME: &str = "hermes";
 const ORIGIN_FILE: &str = "memories/MEMORY.md";
+
+/// The separator of Hermes (`ENTRY_DELIMITER` in `tools/memory_tool.py` of Hermes
+/// v2026.6.19).
+pub(crate) const SEPARATOR: &str = "\n§\n";
 
 /// Collect curated-memory records from `memories/MEMORY.md` under the home.
 ///
@@ -74,27 +80,55 @@ pub(crate) fn record_ids(entries: &[String]) -> Vec<Uuid> {
         .collect()
 }
 
-/// Split curated content into entries.
+/// Split curated content into the text of each record.
 ///
-/// Primary delimiter is `§`. If the file has no `§`, fall back to H2 (`## `)
-/// sections; if it has neither, the whole file is one entry. Blank entries are
-/// dropped.
+/// With a separator in the file, the records are the entries of Hermes. Without
+/// one, fall back to H2 (`## `) sections; if it has none, the whole file is one
+/// entry. Blank entries are dropped.
 pub(crate) fn split_entries(content: &str) -> Vec<String> {
-    if content.trim().is_empty() {
-        return Vec::new();
+    if split_at_separators(content).len() == 1 {
+        let h2 = split_h2(content);
+        if h2.len() > 1 {
+            return h2;
+        }
     }
-    if content.contains('§') {
-        return content
-            .split('§')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+    hermes_entries(content)
+        .into_iter()
+        .map(|entry| content[entry].to_string())
+        .collect()
+}
+
+/// The entries that Hermes reads (`_read_file` in `tools/memory_tool.py`): the
+/// text between separators, without the white space around it.
+pub(crate) fn hermes_entries(text: &str) -> Vec<Range<usize>> {
+    split_at_separators(text)
+        .into_iter()
+        .map(|part| {
+            let entry = &text[part.clone()];
+            let start = part.start + entry.len() - entry.trim_start().len();
+            start..start + entry.trim().len()
+        })
+        .filter(|entry| !entry.is_empty())
+        .collect()
+}
+
+/// The parts of `text` between separators: one part when it has no separator.
+/// Hermes reads each line end as a line feed.
+fn split_at_separators(text: &str) -> Vec<Range<usize>> {
+    let is_line_end = |c: char| c == '\n' || c == '\r';
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (at, mark) in text.match_indices('§') {
+        let after = &text[at + mark.len()..];
+        // A line end belongs to one separator only.
+        if text[start..at].ends_with(is_line_end) && after.starts_with(is_line_end) {
+            parts.push(start..at);
+            let line_end = if after.starts_with("\r\n") { 2 } else { 1 };
+            start = at + mark.len() + line_end;
+        }
     }
-    let h2 = split_h2(content);
-    if h2.len() > 1 {
-        return h2;
-    }
-    vec![content.trim().to_string()]
+    parts.push(start..text.len());
+    parts
 }
 
 /// Split on `## ` H2 headings, keeping the heading with its body.
@@ -251,6 +285,24 @@ mod tests {
             recs[0].id, legacy,
             "occurrence 0 keeps the old id (no churn)"
         );
+    }
+
+    #[test]
+    fn section_sign_inside_a_line_is_text() {
+        for (text, expected) in [
+            ("see § 4\n§\r\ntwo § 5", vec!["see § 4", "two § 5"]),
+            // One separator is enough: no split at the headings.
+            ("## A\na\n\n## B\nb\n§\n", vec!["## A\na\n\n## B\nb"]),
+            // No separator: the headings, else the whole file.
+            (
+                "## A\nsee § 4\n## B\nb\n§",
+                vec!["## A\nsee § 4", "## B\nb\n§"],
+            ),
+            ("# A\n§ see `§`\n", vec!["# A\n§ see `§`"]),
+            (" \n§\n", vec![]),
+        ] {
+            assert_eq!(split_entries(text), expected, "{text:?}");
+        }
     }
 
     #[test]

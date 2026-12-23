@@ -34,17 +34,13 @@ use alf_core::curation::markdown::{as_stored, replace_text};
 use alf_core::{content_hash, Edit, EditResult, Layer, Operation, Outcome};
 
 use crate::config_parser::char_limits;
-use crate::curated_parser::{record_ids, split_entries};
+use crate::curated_parser::{hermes_entries, record_ids, split_entries, SEPARATOR};
 use crate::export::load_config;
 use crate::session_extractor::extract_sessions;
 
 const MEMORY: &str = "memories/MEMORY.md";
 const USER: &str = "memories/USER.md";
 const SOUL: &str = "SOUL.md";
-
-/// The character that separates entries.
-const MARK: char = '\u{a7}';
-const SEPARATOR: &str = "\n\u{a7}\n";
 
 /// Apply `edits` in order. Returns one result for each edit.
 pub(crate) fn apply_edits(home: &Path, agent_id: Uuid, edits: &[Edit]) -> Vec<EditResult> {
@@ -158,33 +154,33 @@ impl<'a> Store<'a> {
         }
 
         let entries = hermes_entries(text);
-        let at = entry_of_record(text, &entries, index).context(
-            "the target is only a part of an entry of memories/MEMORY.md. Hermes separates \
-             entries only with U+00A7 on a line of its own. Change this entry on the agent",
-        )?;
-        let mut expected_entries = slices(text, &entries);
-        let entry = entries[at].clone();
+        if entries.len() != expected.len() {
+            bail!(
+                "the target is only a part of an entry. {MEMORY} has no separator (U+00A7 on a \
+                 line of its own), so Hermes reads all its sections as one entry. Change it on \
+                 the agent"
+            );
+        }
+        let entry = entries[index].clone();
         let result = match &new {
             Some(new) => {
                 expected[index] = new.clone();
-                expected_entries[at] = new;
                 [&text[..entry.start], new, &text[entry.end..]].concat()
             }
             None => {
                 expected.remove(index);
-                expected_entries.remove(at);
                 // One separator goes with the entry.
-                let removed = if let Some(next) = entries.get(at + 1) {
+                let removed = if let Some(next) = entries.get(index + 1) {
                     entry.start..next.start
-                } else if at > 0 {
-                    entries[at - 1].end..entry.end
+                } else if index > 0 {
+                    entries[index - 1].end..entry.end
                 } else {
                     entry
                 };
                 [&text[..removed.start], &text[removed.end..]].concat()
             }
         };
-        check_result(&result, &expected, &expected_entries)?;
+        check_result(&result, &expected)?;
         if new.is_some() {
             check_limit(MEMORY, text, &result, &self.memory_limit)?;
         }
@@ -217,14 +213,12 @@ impl<'a> Store<'a> {
         }
 
         let entries = hermes_entries(text);
-        let mut expected_entries = slices(text, &entries);
         let result = match entries.last() {
             Some(last) => [&text[..last.end], SEPARATOR, &new, &text[last.end..]].concat(),
             None => format!("{text}{new}"),
         };
         expected.push(new.clone());
-        expected_entries.push(&new);
-        check_result(&result, &expected, &expected_entries)?;
+        check_result(&result, &expected)?;
         check_limit(MEMORY, text, &result, &self.memory_limit)?;
 
         if let Some(deferred) = self.write(MEMORY, self.memory.as_deref(), &result)? {
@@ -344,67 +338,19 @@ fn read_file(home: &Path, path: &str) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-/// The entries that Hermes reads (`_read_file`): the text between separators,
-/// without the white space around it. Python reads each line end as a line feed.
-fn hermes_entries(text: &str) -> Vec<Range<usize>> {
-    let is_line_end = |c: char| c == '\n' || c == '\r';
-    let mut parts = Vec::new();
-    let mut start = 0;
-    for (at, mark) in text.match_indices(MARK) {
-        let after = &text[at + mark.len()..];
-        // A line end belongs to one separator only.
-        if text[start..at].ends_with(is_line_end) && after.starts_with(is_line_end) {
-            parts.push(start..at);
-            let line_end = if after.starts_with("\r\n") { 2 } else { 1 };
-            start = at + mark.len() + line_end;
-        }
-    }
-    parts.push(start..text.len());
-    parts
-        .into_iter()
-        .map(|part| {
-            let entry = &text[part.clone()];
-            let start = part.start + entry.len() - entry.trim_start().len();
-            start..start + entry.trim().len()
-        })
-        .filter(|entry| !entry.is_empty())
-        .collect()
-}
-
 fn slices<'t>(text: &'t str, entries: &[Range<usize>]) -> Vec<&'t str> {
     entries.iter().map(|e| &text[e.clone()]).collect()
 }
 
-/// The entry of Hermes that holds exactly the record `index` of the export. The
-/// export also splits at a U+00A7 inside a line, and at level-2 headings when
-/// the file has no U+00A7. `None`: the record is only a part of an entry.
-fn entry_of_record(text: &str, entries: &[Range<usize>], index: usize) -> Option<usize> {
-    let mut first = 0;
-    for (at, entry) in entries.iter().enumerate() {
-        let entry = &text[entry.clone()];
-        let records = if text.contains(MARK) {
-            entry.split(MARK).filter(|e| !e.trim().is_empty()).count()
-        } else {
-            split_entries(entry).len()
-        };
-        if index < first + records {
-            return (records == 1 && !entry.contains(MARK)).then_some(at);
-        }
-        first += records;
-    }
-    None
-}
-
-/// Fails when the export or Hermes does not read the entries that the edit must
-/// give.
-fn check_result(result: &str, expected: &[String], expected_entries: &[&str]) -> Result<()> {
-    if split_entries(result) != expected
-        || slices(result, &hermes_entries(result)) != expected_entries
-    {
+/// Fails when the export does not read `expected`. For example, the result has no
+/// separator and splits at its headings, or the edit adds the first separator to
+/// a file that splits at its headings.
+fn check_result(result: &str, expected: &[String]) -> Result<()> {
+    if split_entries(result) != expected {
         bail!(
-            "the edit would change how alf reads the entries of {MEMORY}. When the file has only \
-             one entry, the entry cannot have more than one level-2 heading (`## `). Each \
-             separator (U+00A7) must be on a line of its own"
+            "the edit would change how alf splits {MEMORY} into records. alf splits the file at \
+             each separator (U+00A7 on a line of its own). Without a separator, it splits the \
+             file at its level-2 headings (`## `)"
         );
     }
     Ok(())
@@ -471,8 +417,8 @@ fn new_content(edit: &Edit) -> Result<&str> {
 /// The text of the edit as an entry: Hermes keeps no white space around it.
 fn new_entry(edit: &Edit) -> Result<String> {
     let content = as_stored(new_content(edit)?.trim());
-    if content.contains(MARK) {
-        bail!("the new text has the character U+00A7, which separates the entries of Hermes");
+    if content.split(['\n', '\r']).any(|line| line == "\u{a7}") {
+        bail!("the new text has a line with only U+00A7, which separates the entries of Hermes");
     }
     Ok(content)
 }

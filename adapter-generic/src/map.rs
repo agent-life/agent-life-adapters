@@ -95,8 +95,56 @@ pub struct MemorySourceSpec {
     /// warning (records will not match the dashboard filter chips).
     #[serde(default)]
     pub allow_noncanonical: bool,
+    /// Marks the source that takes new records (specification Section 6.5). At
+    /// most one source has it, see [`MemoryMap::create_source`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_target: bool,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl MemorySourceSpec {
+    /// The workspace file that gets a new record. A `per_file` source gets a new
+    /// file: `name` takes the place of the `*` in the file name of the glob, and
+    /// `**` stands for no folder. The glob of any other source must name one file.
+    pub(crate) fn create_path(&self, name: &str) -> Result<String> {
+        let mut path = self.glob.clone();
+        if self.chunking == ChunkingMode::PerFile {
+            path = path.replace("**/", "");
+            let file = path.rfind('/').map_or(0, |slash| slash + 1);
+            if path[file..].matches('*').count() != 1 {
+                bail!(
+                    "source `{}` is the create target, so the file name in its glob `{}` \
+                     must have one `*`, as in `notes/*.md`",
+                    self.id,
+                    self.glob
+                );
+            }
+            path = format!("{}{}", &path[..file], path[file..].replace('*', name));
+        }
+        // `[0-9]` is the only other pattern of a glob.
+        if path.contains('*') || path.contains("[0-9]") {
+            bail!(
+                "source `{}` is the create target, so its glob `{}` must name one {}",
+                self.id,
+                self.glob,
+                match self.chunking {
+                    ChunkingMode::PerFile => "folder",
+                    _ => "file",
+                }
+            );
+        }
+        // The export compares globs with paths in this form only.
+        if path.split('/').any(|part| ["", ".", ".."].contains(&part)) {
+            bail!(
+                "source `{}` is the create target, but its glob `{}` is not a plain path in \
+                 the workspace",
+                self.id,
+                self.glob
+            );
+        }
+        Ok(path)
+    }
 }
 
 /// How a SQLite database's rows become records (the `sqlite_rows` chunking mode).
@@ -117,6 +165,10 @@ pub struct SqliteSpec {
     /// (else the `.db` file's mtime is used, which reconcile carries forward).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_column: Option<String>,
+    /// Optional column holding the runtime's own embedding of the content. An
+    /// edit of a row sets it to NULL, because it belongs to the old content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_column: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -259,6 +311,9 @@ impl MemoryMap {
                 if let Some(ts) = &sq.timestamp_column {
                     validate_sqlite_ident("timestamp_column", ts).with_context(ctx)?;
                 }
+                if let Some(embedding) = &sq.embedding_column {
+                    validate_sqlite_ident("embedding_column", embedding).with_context(ctx)?;
+                }
             } else if src.sqlite.is_some() {
                 warnings.push(format!(
                     "source `{}`: `sqlite` block ignored (chunking is not sqlite_rows)",
@@ -291,6 +346,13 @@ impl MemoryMap {
                      filtering and grouping",
                     src.id, src.namespace
                 ));
+            }
+        }
+
+        // A warning, so that a wrong create target stops new records only.
+        if self.memory_sources.iter().any(|s| s.create_target) {
+            if let Err(e) = self.create_source() {
+                warnings.push(format!("alf cannot add new records: {e:#}"));
             }
         }
 
@@ -327,6 +389,35 @@ impl MemoryMap {
         }
 
         Ok(warnings)
+    }
+
+    /// The index of the source that takes new records. Fails, with the reason,
+    /// when no source can take them.
+    pub(crate) fn create_source(&self) -> Result<usize> {
+        let marked: Vec<usize> = (0..self.memory_sources.len())
+            .filter(|&i| self.memory_sources[i].create_target)
+            .collect();
+        let index = match marked[..] {
+            [] => bail!(
+                "no create target in {MAP_FILE}: set \"create_target\": true on the memory \
+                 source that takes new records"
+            ),
+            [index] => index,
+            _ => bail!(
+                "more than one memory source in {MAP_FILE} has \"create_target\": true. \
+                 Keep it on one source"
+            ),
+        };
+        let src = &self.memory_sources[index];
+        if src.memory_type == "episodic" {
+            bail!(
+                "source `{}` is the create target but its type is episodic: alf does not \
+                 add episodic records",
+                src.id
+            );
+        }
+        src.create_path("new")?;
+        Ok(index)
     }
 
     /// `source_runtime_version` = `{framework}/{framework_version}` (design §8),
@@ -880,5 +971,83 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|w| w.contains("sqlite") && w.contains("ignored")));
+    }
+
+    #[test]
+    fn create_target_is_optional_and_not_added_to_old_maps() {
+        let json = map_with(vec![source("a", "a.md", "semantic", "curated")]);
+        let map: MemoryMap = serde_json::from_value(json).unwrap();
+        assert!(map.validate().unwrap().is_empty());
+        let written = serde_json::to_string(&map).unwrap();
+        assert!(!written.contains("create_target"), "{written}");
+        assert!(!written.contains("embedding_column"), "{written}");
+        let err = map.create_source().unwrap_err().to_string();
+        assert!(
+            err.starts_with("no create target in .alf-map.json"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_wrong_create_target_is_a_warning_and_no_error() {
+        let target = |id: &str, glob: &str, ty: &str| {
+            let mut s = source(id, glob, ty, "curated");
+            s["create_target"] = serde_json::json!(true);
+            s
+        };
+        let warnings = |sources| {
+            let map: MemoryMap = serde_json::from_value(map_with(sources)).unwrap();
+            map.validate().unwrap()
+        };
+        assert!(warnings(vec![target("a", "notes/*.md", "semantic")]).is_empty());
+        for (sources, part) in [
+            (vec![target("a", "notes/*.md", "episodic")], "episodic"),
+            (
+                vec![target("a", "notes/a.md", "semantic")],
+                "must have one `*`",
+            ),
+            (
+                vec![
+                    target("a", "a/*.md", "semantic"),
+                    target("b", "b/*.md", "semantic"),
+                ],
+                "more than one memory source",
+            ),
+        ] {
+            let found = warnings(sources);
+            assert!(
+                matches!(&found[..], [w] if w.contains("alf cannot add new records") && w.contains(part)),
+                "{found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_path_makes_a_name_that_the_glob_matches() {
+        for (chunking, glob, expected) in [
+            ("per_file", "*.md", Some("x.md")),
+            ("per_file", "notes/**/n-*.md", Some("notes/n-x.md")),
+            ("per_file", "notes/*", Some("notes/x")),
+            ("per_file", "notes/a.md", None),
+            ("per_file", "*/a-*.md", None),
+            ("per_file", "notes/**", None),
+            ("per_file", "[0-9]/*.md", None),
+            ("per_file", "../*.md", None),
+            ("by_heading", "notes/a.md", Some("notes/a.md")),
+            ("by_heading", "notes/*.md", None),
+            ("by_heading", "**/a.md", None),
+            ("by_heading", "[0-9].md", None),
+            ("by_heading", "./a.md", None),
+            ("by_heading", "/a.md", None),
+        ] {
+            let mut json = source("a", glob, "semantic", "curated");
+            json["chunking"] = serde_json::json!(chunking);
+            let src: MemorySourceSpec = serde_json::from_value(json).unwrap();
+            let path = src.create_path("x").ok();
+            assert_eq!(path.as_deref(), expected, "{chunking} {glob}");
+            if let Some(path) = path {
+                assert!(alf_core::chunk::path_matches(glob, &path), "{glob}");
+            }
+        }
     }
 }

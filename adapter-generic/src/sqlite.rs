@@ -52,24 +52,8 @@ pub fn extract_rows(
         .as_ref()
         .context("sqlite source missing its `sqlite` block")?;
 
-    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("opening sqlite db {}", db_path.display()))?;
-    // Wait out a short-lived writer lock instead of failing the export on the
-    // first SQLITE_BUSY (§3.7.1: the reader waits up to 5 s for a busy db).
-    conn.busy_timeout(Duration::from_secs(5))
-        .context("setting sqlite busy_timeout")?;
-    // Disable SQLite's double-quoted-string-literal misfeature: without this a
-    // misconfigured column name (e.g. a typo'd content_column) silently
-    // evaluates as a literal string for every row instead of erroring — the
-    // exact silent-garbage failure the hard-fail contract (§3.7.1) forbids.
-    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
-        .context("disabling sqlite double-quoted string literals")?;
-
-    // Absent table → no records (do not fail the whole export on a lazy store).
-    let table_exists: bool = conn
-        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?
-        .exists([spec.table.as_str()])?;
-    if !table_exists {
+    let conn = open(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if !table_exists(&conn, &spec.table)? {
         return Ok((Vec::new(), Vec::new()));
     }
 
@@ -131,14 +115,7 @@ pub fn extract_rows(
         // discriminator because one source's glob may match several `.db` files
         // whose pks overlap — like text sources, the file path is identity-bearing
         // (so moving/renaming a database re-mints its rows' ids).
-        let id = Uuid::new_v5(
-            generic_ns,
-            format!(
-                "sqlite-row:{agent_id}:{rel_path}:{}:{}:{pk}",
-                src.id, spec.table
-            )
-            .as_bytes(),
-        );
+        let id = row_id(generic_ns, agent_id, rel_path, &src.id, &spec.table, &pk);
         // A parseable timestamp column → created_at + observed_at; else the file
         // mtime (reconcile carries a matched row's created_at forward, so a mtime
         // that moves on every edit never surfaces as a spurious update).
@@ -209,6 +186,45 @@ pub fn extract_rows(
     Ok((records, warnings))
 }
 
+/// Open `db_path` with the settings that each read and each write needs.
+pub(crate) fn open(db_path: &Path, flags: OpenFlags) -> Result<Connection> {
+    let conn = Connection::open_with_flags(db_path, flags)
+        .with_context(|| format!("opening sqlite db {}", db_path.display()))?;
+    // Wait up to 5 s for a short-lived writer lock instead of failing on the
+    // first SQLITE_BUSY.
+    conn.busy_timeout(Duration::from_secs(5))
+        .context("setting sqlite busy_timeout")?;
+    // Disable SQLite's double-quoted-string-literal misfeature: without this a
+    // misconfigured column name (e.g. a typo'd content_column) silently
+    // evaluates as a literal string for every row instead of erroring: the
+    // exact silent-garbage failure the hard-fail contract forbids.
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
+        .context("disabling sqlite double-quoted string literals")?;
+    Ok(conn)
+}
+
+/// An absent table gives no records: a lazy store must not fail the export.
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?
+        .exists([table])?)
+}
+
+/// The record id of the row with the primary key `pk`.
+pub(crate) fn row_id(
+    generic_ns: &Uuid,
+    agent_id: Uuid,
+    rel_path: &str,
+    source_id: &str,
+    table: &str,
+    pk: &str,
+) -> Uuid {
+    Uuid::new_v5(
+        generic_ns,
+        format!("sqlite-row:{agent_id}:{rel_path}:{source_id}:{table}:{pk}").as_bytes(),
+    )
+}
+
 /// Parse a row timestamp (§3.7.1): RFC3339, SQLite's default
 /// `YYYY-MM-DD HH:MM:SS[.fff]` (read as UTC), or integer epoch seconds —
 /// anything else is `None` (the caller falls back to the file mtime and counts
@@ -230,7 +246,7 @@ fn parse_row_timestamp(s: &str) -> Option<DateTime<Utc>> {
 /// Canonical string for a sqlite cell: text as-is, integers/reals decimalised,
 /// NULL as empty, a blob lossily decoded. Keeps the id preimage and content
 /// stable across reads.
-fn value_to_string(v: Value) -> String {
+pub(crate) fn value_to_string(v: Value) -> String {
     match v {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),

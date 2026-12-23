@@ -9,10 +9,43 @@
 use std::ops::Range;
 
 use anyhow::{bail, Result};
+use chrono::{NaiveDate, Utc};
 
 use crate::chunk::MarkdownSection;
+use crate::content_hash;
 
 const MARKER: &str = "## ";
+
+/// The heading of a new record whose text has none. The date follows.
+const NOTE_HEADING: &str = "## Note ";
+
+/// The section for a new record with the text `content`: a text that does not
+/// start with a level-2 heading gets one.
+pub fn new_section(content: &str) -> String {
+    if content.starts_with(MARKER) {
+        content.to_string()
+    } else {
+        format!("{NOTE_HEADING}{}\n{content}", Utc::now().date_naive())
+    }
+}
+
+/// The index of the section that already holds the new record `content`. It can
+/// have the heading that [`new_section`] added on an earlier day.
+pub fn find_section(sections: &[MarkdownSection], content: &str) -> Option<usize> {
+    let wanted = content_hash(&as_stored(content));
+    sections.iter().position(|s| {
+        content_hash(&s.content) == wanted
+            || note_body(&s.content).is_some_and(|body| content_hash(body) == wanted)
+    })
+}
+
+/// The text below a heading that [`new_section`] added.
+fn note_body(section: &str) -> Option<&str> {
+    let (heading, body) = section.split_once('\n')?;
+    let date = heading.strip_prefix(NOTE_HEADING)?;
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+    Some(body)
+}
 
 /// The text that an export reads after a write of `text` into a section. The
 /// export joins the lines of a section with a line feed. A carriage return at

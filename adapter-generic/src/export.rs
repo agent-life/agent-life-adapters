@@ -27,7 +27,7 @@ use alf_core::{
     AGENT_ID_FILE,
 };
 
-use crate::map::{MemoryMap, MemorySourceSpec, MAP_FILE};
+use crate::map::{ChunkingMode, MemoryMap, MemorySourceSpec, MAP_FILE};
 use crate::{ExportReport, FileEntry, WorkspaceEnumeration};
 
 pub(crate) const RUNTIME: &str = "generic";
@@ -53,7 +53,7 @@ const CONTROL_FILES: &[&str] = &[
 /// **One-way door.** Every generic agent's birth ids derive from this constant;
 /// changing it re-mints every record id in every existing generic archive. The
 /// bytes spell `generic-alf-ns01`. Do not change.
-const GENERIC_NS: Uuid = Uuid::from_bytes(*b"generic-alf-ns01");
+pub(crate) const GENERIC_NS: Uuid = Uuid::from_bytes(*b"generic-alf-ns01");
 
 /// UUID v5 namespace for deriving a stable agent id from a workspace path when
 /// no `.alf-agent-id` file is present. Distinct from [`GENERIC_NS`] so the two
@@ -100,7 +100,7 @@ fn resolve_agent_id(workspace: &Path) -> Result<Uuid> {
 /// yields an empty matcher; a malformed one yields an empty matcher + a warning,
 /// so a broken ignore file can never silently drop files or block the backup —
 /// the same posture as every other adapter.
-fn load_alfignore(workspace: &Path) -> (Gitignore, Vec<String>) {
+pub(crate) fn load_alfignore(workspace: &Path) -> (Gitignore, Vec<String>) {
     let path = workspace.join(".alfignore");
     if !path.is_file() {
         return (Gitignore::empty(), Vec::new());
@@ -124,7 +124,7 @@ fn load_alfignore(workspace: &Path) -> (Gitignore, Vec<String>) {
     }
 }
 
-fn is_alfignored(matcher: &Gitignore, rel: &str) -> bool {
+pub(crate) fn is_alfignored(matcher: &Gitignore, rel: &str) -> bool {
     matcher
         .matched_path_or_any_parents(rel, /* is_dir = */ false)
         .is_ignore()
@@ -135,7 +135,7 @@ fn is_alfignored(matcher: &Gitignore, rel: &str) -> bool {
 /// only stops directory descent, but `is_file()`/`read` still resolve a
 /// symlinked *file* to its target, so a `knowledge/leak.md -> ~/.ssh/id_rsa`
 /// would otherwise be ingested. `.git/` internals are always skipped.
-fn workspace_files(workspace: &Path) -> Vec<(String, PathBuf)> {
+pub(crate) fn workspace_files(workspace: &Path) -> Vec<(String, PathBuf)> {
     let mut files: Vec<(String, PathBuf)> = WalkDir::new(workspace)
         .follow_links(false)
         .into_iter()
@@ -161,7 +161,7 @@ fn workspace_files(workspace: &Path) -> Vec<(String, PathBuf)> {
 /// that bypassed `map::validate`). Rejects absolute/`..` paths (string) and
 /// symlink-or-otherwise-escaping targets (canonicalize + containment). `Ok(None)`
 /// means the path is safe but the file simply does not exist.
-fn safe_map_file(workspace: &Path, rel: &str) -> Result<Option<PathBuf>> {
+pub(crate) fn safe_map_file(workspace: &Path, rel: &str) -> Result<Option<PathBuf>> {
     crate::map::reject_unsafe_relpath(rel)?;
     let abs = workspace.join(rel);
     if !abs.exists() {
@@ -193,15 +193,20 @@ pub(crate) fn parse_memory_type(s: &str) -> MemoryType {
         .unwrap_or_else(|_| MemoryType::Unknown(s.to_string()))
 }
 
-/// Chunk one file into records per its source spec.
-fn parse_source_file(
-    src: &MemorySourceSpec,
-    relative_path: &str,
-    content: &str,
-    file_mtime: DateTime<Utc>,
-    agent_id: Uuid,
-) -> Vec<MemoryRecord> {
-    let sections = match src.chunking.strategy() {
+/// The index of the memory source that reads the workspace file `rel`: the first
+/// one whose glob matches. S3: control/metadata files never become records.
+pub(crate) fn source_of(map: &MemoryMap, rel: &str) -> Option<usize> {
+    if CONTROL_FILES.contains(&rel) {
+        return None;
+    }
+    map.memory_sources
+        .iter()
+        .position(|s| alf_core::chunk::path_matches(&s.glob, rel))
+}
+
+/// Split the text of one file into the sections that become records.
+pub(crate) fn split_file(chunking: ChunkingMode, content: &str) -> Vec<MarkdownSection> {
+    match chunking.strategy() {
         ChunkingStrategy::OneRecordPerFile => {
             if content.trim().is_empty() {
                 return Vec::new();
@@ -218,33 +223,50 @@ fn parse_source_file(
         }
         // The map exposes only per_file / by_heading; these vocabulary-only
         // strategies are never produced by `ChunkingMode::strategy`.
-        ChunkingStrategy::VaultEntries | ChunkingStrategy::FileListingOnly => return Vec::new(),
-    };
+        ChunkingStrategy::VaultEntries | ChunkingStrategy::FileListingOnly => Vec::new(),
+    }
+}
 
+/// The record ids of the sections of one file, in order.
+///
+/// Birth ids are a pure function of the file: occurrence counts duplicate
+/// contents over the FULL ordered section list, trailing-trim keyed to match
+/// `alf_core::ids::memory_record_id`.
+pub(crate) fn record_ids(
+    agent_id: Uuid,
+    relative_path: &str,
+    sections: &[MarkdownSection],
+) -> Vec<Uuid> {
+    let mut occurrences: HashMap<&str, u32> = HashMap::new();
+    sections
+        .iter()
+        .map(|section| {
+            let occ = occurrences
+                .entry(section.content.trim_end())
+                .and_modify(|c| *c += 1)
+                .or_insert(0);
+            alf_core::ids::memory_record_id(
+                &GENERIC_NS,
+                agent_id,
+                relative_path,
+                &section.content,
+                *occ,
+            )
+        })
+        .collect()
+}
+
+/// Chunk one file into records per its source spec.
+fn parse_source_file(
+    src: &MemorySourceSpec,
+    relative_path: &str,
+    content: &str,
+    file_mtime: DateTime<Utc>,
+    agent_id: Uuid,
+) -> Vec<MemoryRecord> {
+    let sections = split_file(src.chunking, content);
     let memory_type = parse_memory_type(&src.memory_type);
-
-    // Birth ids are a pure function of the file: occurrence counts duplicate
-    // contents over the FULL ordered section list, trailing-trim keyed to match
-    // `alf_core::ids::memory_record_id`.
-    let ids: Vec<Uuid> = {
-        let mut occurrences: HashMap<&str, u32> = HashMap::new();
-        sections
-            .iter()
-            .map(|section| {
-                let occ = occurrences
-                    .entry(section.content.trim_end())
-                    .and_modify(|c| *c += 1)
-                    .or_insert(0);
-                alf_core::ids::memory_record_id(
-                    &GENERIC_NS,
-                    agent_id,
-                    relative_path,
-                    &section.content,
-                    *occ,
-                )
-            })
-            .collect()
-    };
+    let ids = record_ids(agent_id, relative_path, &sections);
 
     // Timestamps (design §8/§9): a resolvable date → midnight UTC as both
     // created_at and observed_at; otherwise created_at = mtime, observed_at
@@ -580,7 +602,7 @@ enum RawSource {
 /// before its bytes are pulled into memory — a restore would reject the entry
 /// anyway. The underlying `io::Error` is preserved in the chain so callers can
 /// detect `NotFound` (the WAL-sidecar checkpoint race in [`collect`]).
-fn read_raw_capped(path: &Path, rel: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_raw_capped(path: &Path, rel: &str) -> Result<Vec<u8>> {
     let len = fs::metadata(path)
         .with_context(|| format!("reading raw source {rel}"))?
         .len();
@@ -605,6 +627,13 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 fn sidecar_base(rel: &str) -> Option<&str> {
     rel.strip_suffix("-wal")
         .or_else(|| rel.strip_suffix("-shm"))
+}
+
+/// Whether `rel` is a sidecar of a database that the same source matches.
+pub(crate) fn is_sidecar(workspace: &Path, src: &MemorySourceSpec, rel: &str) -> bool {
+    sidecar_base(rel).is_some_and(|base_rel| {
+        alf_core::chunk::path_matches(&src.glob, base_rel) && workspace.join(base_rel).is_file()
+    })
 }
 
 /// Everything one workspace walk produces: parsed records + the deduplicated raw
@@ -634,15 +663,7 @@ fn collect(workspace: &Path, map: &MemoryMap, agent_id: Uuid) -> Result<Collecte
 
     // Memory-source files (single walk; symlinks/.git already filtered).
     for (rel, abs) in workspace_files(workspace) {
-        // S3: control/metadata files never become records.
-        if CONTROL_FILES.contains(&rel.as_str()) {
-            continue;
-        }
-        let Some(idx) = map
-            .memory_sources
-            .iter()
-            .position(|s| alf_core::chunk::path_matches(&s.glob, &rel))
-        else {
+        let Some(idx) = source_of(map, &rel) else {
             continue;
         };
         if is_alfignored(&matcher, &rel) {
@@ -660,13 +681,9 @@ fn collect(workspace: &Path, map: &MemoryMap, agent_id: Uuid) -> Result<Collecte
             // hard-failed the whole export). Only skipped when the matched
             // base `.db` actually exists — a glob naming ONLY a sidecar is a
             // real misconfiguration and keeps the hard-fail (decision 4).
-            if let Some(base_rel) = sidecar_base(&rel) {
-                if alf_core::chunk::path_matches(&src.glob, base_rel)
-                    && workspace.join(base_rel).is_file()
-                {
-                    raw.entry(rel).or_insert(RawSource::Bytes(bytes));
-                    continue;
-                }
+            if is_sidecar(workspace, src, &rel) {
+                raw.entry(rel).or_insert(RawSource::Bytes(bytes));
+                continue;
             }
             // A `sqlite_rows` source: the `.db` bytes were just read; capture
             // its `-wal`/`-shm` sidecars eagerly and CONSECUTIVELY (WP-G.3) so
@@ -1143,6 +1160,7 @@ mod tests {
             tags: vec!["hashtags".into()],
             sqlite: None,
             allow_noncanonical: false,
+            create_target: false,
             extra: HashMap::new(),
         };
         assert_eq!(
@@ -1164,6 +1182,7 @@ mod tests {
             tags: vec!["static:kb".into(), "frontmatter:topics".into()],
             sqlite: None,
             allow_noncanonical: false,
+            create_target: false,
             extra: HashMap::new(),
         };
         let md = "---\ntopics: [rust, alf]\n---\n# Doc\nbody";

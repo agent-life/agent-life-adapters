@@ -21,10 +21,14 @@ pub use alf_core::adapter::{
     ArchiveEnumeration, ExportReport, FileEntry, ImportOptions, ImportReport, WorkspaceEnumeration,
 };
 pub use alf_core::{Adapter, AgentBinding};
+use alf_core::{Edit, EditResult};
 
+mod apply;
 pub mod export;
 pub mod import;
 pub mod map;
+mod row_edits;
+pub mod row_guard;
 pub mod sqlite;
 pub mod watch;
 
@@ -83,6 +87,15 @@ impl Adapter for GenericAdapter {
 
     fn watch_paths(&self, workspace: &Path) -> Vec<alf_core::WatchSpec> {
         watch::watch_paths(workspace)
+    }
+
+    fn apply_edits(
+        &self,
+        binding: &AgentBinding,
+        alf_agent_id: Uuid,
+        edits: &[Edit],
+    ) -> Result<Vec<EditResult>> {
+        Ok(apply::apply_edits(&binding.workspace, alf_agent_id, edits))
     }
 
     // `discover_agents` (single-agent default), `export_agent`, and

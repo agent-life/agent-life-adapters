@@ -516,7 +516,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// (capture plan §7 — no synthetic `memory.db` schema).
 #[cfg(test)]
 pub(crate) fn committed_ddl() -> Vec<String> {
-    let raw = include_str!("../testkit/captured/brain.db.schema.sql");
+    let raw = include_str!("../testkit/captured/brain.db.schema-0.9.1.sql");
     split_sql(raw)
         .into_iter()
         .filter(|s| {

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
@@ -14,6 +14,7 @@ use regex::Regex;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use alf_core::chunk::MarkdownSection;
 use alf_core::{
     ExtractionMethod, MemoryRecord, MemoryStatus, MemoryType, SourceProvenance, TemporalMetadata,
 };
@@ -44,17 +45,8 @@ const RUNTIME: &str = "zeroclaw";
 // note before touching this.
 // ---------------------------------------------------------------------------
 
-/// A section extracted from a Markdown file by splitting on H2 headings.
-#[derive(Debug, Clone)]
-struct MarkdownSection {
-    heading: Option<String>,
-    content: String,
-    line_start: usize,
-    line_end: usize,
-}
-
 /// Split Markdown content on `## ` (H2) headings.
-fn split_markdown_sections(content: &str) -> Vec<MarkdownSection> {
+pub(crate) fn split_markdown_sections(content: &str) -> Vec<MarkdownSection> {
     let lines: Vec<&str> = content.lines().collect();
     let mut sections = Vec::new();
     let mut current_heading: Option<String> = None;
@@ -181,6 +173,33 @@ fn record_id(agent_id: Uuid, relative_path: &str, content: &str, occurrence: u32
     alf_core::ids::memory_record_id(&ZEROCLAW_NS, agent_id, relative_path, content, occurrence)
 }
 
+/// The id of each section of a file, in file order.
+pub(crate) fn record_ids(
+    agent_id: Uuid,
+    relative_path: &str,
+    sections: &[MarkdownSection],
+) -> Vec<Uuid> {
+    // Occurrence counts duplicate contents over the full section list so birth
+    // ids stay a pure function of the file (keys trimmed to match the id
+    // derivation — see `alf_core::ids::memory_record_id`).
+    let mut occurrences: HashMap<&str, u32> = HashMap::new();
+    sections
+        .iter()
+        .map(|section| {
+            let occ = occurrences
+                .entry(section.content.trim_end())
+                .and_modify(|c| *c += 1)
+                .or_insert(0);
+            record_id(agent_id, relative_path, &section.content, *occ)
+        })
+        .collect()
+}
+
+/// Whether the records of a file are episodic: daily files and session files.
+pub(crate) fn is_episodic(relative_path: &str) -> bool {
+    classify_file(relative_path).memory_type == MemoryType::Episodic
+}
+
 /// Parse a single markdown file into memory records.
 fn parse_memory_file(
     file_path: &Path,
@@ -206,17 +225,8 @@ fn parse_memory_file(
 
     let mut records = Vec::with_capacity(sections.len());
 
-    // Occurrence counts duplicate contents over the full section list so birth
-    // ids stay a pure function of the file (keys trimmed to match the id
-    // derivation — see `alf_core::ids::memory_record_id`).
-    let mut occurrences: HashMap<&str, u32> = HashMap::new();
-
-    for section in sections.iter() {
-        let occ = occurrences
-            .entry(section.content.trim_end())
-            .and_modify(|c| *c += 1)
-            .or_insert(0);
-        let id = record_id(agent_id, relative_path, &section.content, *occ);
+    let ids = record_ids(agent_id, relative_path, &sections);
+    for (section, id) in sections.iter().zip(ids) {
         let created_at = classification.observed_at.unwrap_or(file_mtime);
 
         let raw_source = serde_json::json!({
@@ -286,13 +296,25 @@ pub fn collect_markdown_memory(
     agent_id: Uuid,
     runtime_version: Option<&str>,
 ) -> Result<Vec<MemoryRecord>> {
-    let memory_dir = workspace.join("memory");
-    if !memory_dir.is_dir() {
-        return Ok(Vec::new());
+    let mut all_records = Vec::new();
+    for (relative, path) in memory_files(workspace) {
+        let records = parse_memory_file(&path, &relative, agent_id, runtime_version)?;
+        all_records.extend(records);
     }
 
-    let mut all_records = Vec::new();
+    all_records.sort_by_key(|r| r.temporal.created_at);
 
+    Ok(all_records)
+}
+
+/// The `.md` files of `{workspace}/memory/`: the relative path and the path.
+pub(crate) fn memory_files(workspace: &Path) -> Vec<(String, PathBuf)> {
+    let memory_dir = workspace.join("memory");
+    if !memory_dir.is_dir() {
+        return Vec::new();
+    }
+
+    let mut files = Vec::new();
     for entry in WalkDir::new(&memory_dir)
         .follow_links(false)
         .into_iter()
@@ -311,14 +333,9 @@ pub fn collect_markdown_memory(
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-
-        let records = parse_memory_file(path, &relative, agent_id, runtime_version)?;
-        all_records.extend(records);
+        files.push((relative, path.to_path_buf()));
     }
-
-    all_records.sort_by_key(|r| r.temporal.created_at);
-
-    Ok(all_records)
+    files
 }
 
 // ---------------------------------------------------------------------------

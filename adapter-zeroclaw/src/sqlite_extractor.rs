@@ -102,7 +102,7 @@ pub fn records_from_conn(
 /// parses, else a DETERMINISTIC v5 fallback (a random one would churn every
 /// export — WP4.1 §8.3). Shared by the row mapper and the supersession map so
 /// both resolve a native id to the same ALF uuid.
-fn row_alf_id(native_id: &str, alf_agent_id: Uuid) -> Uuid {
+pub(crate) fn row_alf_id(native_id: &str, alf_agent_id: Uuid) -> Uuid {
     Uuid::parse_str(native_id).unwrap_or_else(|_| {
         Uuid::new_v5(
             &crate::markdown_parser::ZEROCLAW_NS,
@@ -265,7 +265,7 @@ fn map_row_to_record(
 /// synced verbatim as `Semantic` — ALF is framework-neutral on secrets in
 /// framework memory (capture plan §10.8); the `credentials` category tag on the
 /// record keeps such rows identifiable.
-fn classify_category(category: &str) -> MemoryType {
+pub(crate) fn classify_category(category: &str) -> MemoryType {
     match category.to_lowercase().as_str() {
         "core" => MemoryType::Semantic,
         "episodic" => MemoryType::Episodic,

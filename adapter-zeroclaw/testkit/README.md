@@ -24,6 +24,11 @@ assumptions in the Agent Life repos and give the adapter an accurate fixture.
 Pinned by the installer to the latest published release: **ZeroClaw v0.8.2**
 (prebuilt `x86_64-unknown-linux-gnu`). `config.toml` is **schema_version 3**.
 
+`captured/brain.db.schema-0.9.1.sql` is the `brain.db` schema of ZeroClaw v0.9.1, from the same
+steps (`zeroclaw memory reindex`, then `.schema`). The unit tests use it. It adds the table
+`memory_meta`, the columns `kind`, `pinned`, `tenant_id` and `principal_id` of `memories`, and two
+indexes. The full-text table and its triggers are the same as in v0.8.2.
+
 ## Key findings (verified on disk — see `captured/`)
 
 - **Multi-agent = multiple `[agents.<alias>]` blocks in ONE `~/.zeroclaw/config.toml`.**

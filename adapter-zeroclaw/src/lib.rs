@@ -28,7 +28,9 @@ pub use alf_core::adapter::{
     ArchiveEnumeration, ExportReport, FileEntry, ImportOptions, ImportReport, WorkspaceEnumeration,
 };
 pub use alf_core::{Adapter, AgentBinding};
+use alf_core::{Edit, EditResult};
 
+mod apply;
 pub mod brain_db;
 pub mod config_parser;
 pub mod export;
@@ -36,6 +38,7 @@ pub mod identity_parser;
 pub mod import;
 pub mod markdown_parser;
 pub mod principals_parser;
+mod row_edits;
 pub mod sqlite_extractor;
 pub mod watch;
 
@@ -116,5 +119,14 @@ impl Adapter for ZeroClawAdapter {
         output: &Path,
     ) -> Result<ExportReport> {
         export::export_agent(binding, alf_agent_id, output)
+    }
+
+    fn apply_edits(
+        &self,
+        binding: &AgentBinding,
+        alf_agent_id: Uuid,
+        edits: &[Edit],
+    ) -> Result<Vec<EditResult>> {
+        Ok(apply::apply_edits(binding, alf_agent_id, edits))
     }
 }

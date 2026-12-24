@@ -17,13 +17,15 @@
 //! both in the first-sync and delta paths.
 
 use crate::adapter;
-use crate::api_client::{ApiClient, RegisterAgentOutcome};
+use crate::api_client::{ApiClient, RegisterAgentOutcome, SyncRef};
 use crate::commands::restore::{
     ensure_sync_not_during_restore, fetch_cloud_base, persist_cloud_base, pull_cloud_base,
 };
 use crate::config::Config;
+use crate::curation::{fault, Edits, Layers, WrittenFile};
 use crate::errors::{codes, CliError};
 use crate::output;
+use crate::schema::EditsSummary;
 use crate::selector::{self, SelectedAgent, SelectorSource};
 use crate::state::{local_base_exists, local_base_path, state_file_path, AgentState};
 
@@ -59,6 +61,10 @@ pub(crate) struct SyncResult {
     /// True iff this sync invocation pulled the cloud base because the local
     /// base was missing (i.e. went through the `--recover` path).
     recovered: bool,
+    /// What the sync did with the approved edits of the agent. Omitted when the
+    /// service gave no answer about edits, and in the first sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edits: Option<EditsSummary>,
     /// The agent this sync operated on and how it was selected (WP0).
     agent: SyncAgentRef,
 }
@@ -88,6 +94,8 @@ struct SyncAllEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     no_changes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    edits: Option<EditsSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<String>,
@@ -107,6 +115,12 @@ pub(crate) struct SyncOutcome {
     /// Full snapshot forced on the delta path (tracked files changed).
     resnapshot: bool,
     snapshot_path: PathBuf,
+    /// `None`: the service gave no answer about edits.
+    edits: Option<EditsSummary>,
+    /// The files that the approved edits changed in the live store.
+    // The watch loop will read it.
+    #[allow(dead_code)]
+    pub(crate) wrote: Vec<WrittenFile>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -533,6 +547,7 @@ pub(crate) fn build_sync_result(outcome: SyncOutcome, selected: &SelectedAgent) 
         snapshot_path: outcome.snapshot_path.to_string_lossy().into(),
         no_changes: outcome.no_changes,
         recovered: outcome.recovered,
+        edits: outcome.edits,
         agent: SyncAgentRef {
             runtime_agent: selected.alias.clone(),
             alf_agent_id: selected.alf_agent_id,
@@ -596,6 +611,7 @@ fn run_all(
                 ok: true,
                 sequence: Some(outcome.sequence),
                 no_changes: outcome.no_changes.then_some(true),
+                edits: outcome.edits,
                 error: None,
                 code: None,
                 hint: None,
@@ -614,6 +630,7 @@ fn run_all(
                     ok: false,
                     sequence: None,
                     no_changes: None,
+                    edits: None,
                     error: Some(format!("{err:#}")),
                     code,
                     hint,
@@ -637,6 +654,7 @@ fn run_all(
                         ""
                     }
                 );
+                print_human_edits(r.edits.as_ref());
             } else {
                 println!(
                     "{} {}  {}",
@@ -733,14 +751,49 @@ pub(crate) fn sync_one(
         ));
     }
 
+    let agent_id = selected.alf_agent_id;
+    let mut binding = selected.binding.clone();
+    binding.workspace = workspace.clone();
+
+    // Decide the sync mode strictly from (sequence, base_present, recover).
+    let state = AgentState::load(agent_id)?;
+    let base_present = local_base_exists(agent_id)?;
+    let mut mode = decide_sync_mode(&state, base_present, recover);
+
+    let snapshot_path = local_base_path(agent_id)?;
+    if let Some(parent) = snapshot_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create state directory {}", parent.display()))?;
+    }
+
+    // Before the edits: they need the rebuilt base.
+    if let SyncMode::Recover { base_sequence } = &mut mode {
+        progress.emit(&format!(
+            "  Local base missing — recovering from cloud (base sequence {base_sequence})..."
+        ));
+        // pull_cloud_base writes base.alf and state.toml under ~/.alf/state/.
+        let cloud = pull_cloud_base(client, agent_id, progress)?;
+        progress.emit(&format!(
+            "  Recovered local base at sequence {} ({})",
+            cloud.latest_sequence,
+            cloud.local_base.display()
+        ));
+        *base_sequence = cloud.latest_sequence;
+    }
+
+    // Before the export: it must show the approved edits.
+    let mut edits = Edits::open(agent_id, progress)?;
+    if matches!(mode, SyncMode::Delta { .. } | SyncMode::Recover { .. }) {
+        edits.report(client, progress);
+        edits.fetch_and_apply(client, adapt, &binding, progress);
+    }
+
     let temp_dir = tempfile::tempdir().context("Failed to create temp directory")?;
     let temp_alf = temp_dir.path().join("snapshot.alf");
 
     progress.emit("  Exporting workspace...");
     // Export through the agent-aware seam: the mapping's id is written through
     // to the workspace, so manifest.agent.id == selected.alf_agent_id.
-    let mut binding = selected.binding.clone();
-    binding.workspace = workspace.clone();
     let report = adapt.export_agent(&binding, selected.alf_agent_id, &temp_alf)?;
     progress.emit(&format!(
         "  Exported {} memory records",
@@ -765,20 +818,7 @@ pub(crate) fn sync_one(
             selected.alf_agent_id
         );
     }
-    let agent_id = selected.alf_agent_id;
-
-    // Decide the sync mode strictly from (sequence, base_present, recover).
-    let state = AgentState::load(agent_id)?;
-    let base_present = local_base_exists(agent_id)?;
-    let mode = decide_sync_mode(&state, base_present, recover);
-
-    let snapshot_path = local_base_path(agent_id)?;
-    if let Some(parent) = snapshot_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create state directory {}", parent.display()))?;
-    }
-
-    match mode {
+    let mut outcome = match mode {
         SyncMode::FirstSync => execute_first_sync(
             client,
             agent_id,
@@ -788,8 +828,9 @@ pub(crate) fn sync_one(
             &temp_alf,
             &snapshot_path,
             force_first_sync,
+            &mut edits,
             progress,
-        ),
+        )?,
         SyncMode::Delta { base_sequence } => execute_delta(
             client,
             agent_id,
@@ -800,32 +841,22 @@ pub(crate) fn sync_one(
             &temp_alf,
             &snapshot_path,
             /* recovered: */ false,
+            &mut edits,
             progress,
-        ),
-        SyncMode::Recover { base_sequence } => {
-            progress.emit(&format!(
-                "  Local base missing — recovering from cloud (base sequence {base_sequence})..."
-            ));
-            // pull_cloud_base writes base.alf and state.toml under ~/.alf/state/.
-            let cloud = pull_cloud_base(client, agent_id, progress)?;
-            progress.emit(&format!(
-                "  Recovered local base at sequence {} ({})",
-                cloud.latest_sequence,
-                cloud.local_base.display()
-            ));
-            execute_delta(
-                client,
-                agent_id,
-                runtime,
-                cloud.latest_sequence,
-                Some(Utc::now()),
-                &alf_bytes,
-                &temp_alf,
-                &snapshot_path,
-                /* recovered: */ true,
-                progress,
-            )
-        }
+        )?,
+        SyncMode::Recover { base_sequence } => execute_delta(
+            client,
+            agent_id,
+            runtime,
+            base_sequence,
+            Some(Utc::now()),
+            &alf_bytes,
+            &temp_alf,
+            &snapshot_path,
+            /* recovered: */ true,
+            &mut edits,
+            progress,
+        )?,
         SyncMode::BailMissingBase {
             last_synced_sequence,
         } => bail!(
@@ -837,7 +868,11 @@ pub(crate) fn sync_one(
             runtime,
             workspace.display()
         ),
-    }
+    };
+    fault("before_report");
+    edits.report(client, progress);
+    (outcome.edits, outcome.wrote) = edits.finish();
+    Ok(outcome)
 }
 
 /// Fail-closed pre-network drift guard: a workspace `.alf-agent-id` that
@@ -882,6 +917,7 @@ fn print_human_outcome(outcome: &SyncOutcome, agent_id: Uuid) -> Result<()> {
             "{} No changes detected — already up to date",
             "✓".green().bold()
         );
+        print_human_edits(outcome.edits.as_ref());
         return Ok(());
     }
     let label = match (outcome.delta, outcome.resnapshot, outcome.recovered) {
@@ -900,7 +936,28 @@ fn print_human_outcome(outcome: &SyncOutcome, agent_id: Uuid) -> Result<()> {
     );
     println!("  Snapshot base: {}", outcome.snapshot_path.display());
     println!("  State file:    {}", state_path.display());
+    print_human_edits(outcome.edits.as_ref());
     Ok(())
+}
+
+/// The approved edits of a sync, one line for each. Prints nothing without edits.
+fn print_human_edits(edits: Option<&EditsSummary>) {
+    let Some(edits) = edits else { return };
+    if edits.items.is_empty() && edits.reported == 0 {
+        return;
+    }
+    println!(
+        "  Approved edits: {} applied, {} need review, {} failed, {} deferred ({} reported)",
+        edits.applied, edits.needs_review, edits.failed, edits.deferred, edits.reported
+    );
+    for item in &edits.items {
+        if let Some(reason) = &item.reason {
+            println!("    {}: {reason}", item.edit_id);
+        }
+    }
+    if edits.more {
+        println!("  More approved edits wait. Run alf sync again.");
+    }
 }
 
 /// True when an error string carries an HTTP auth rejection. Shared by the
@@ -1047,6 +1104,7 @@ fn execute_first_sync(
     temp_alf: &Path,
     snapshot_path: &Path,
     force_first_sync: bool,
+    edits: &mut Edits,
     progress: Progress,
 ) -> Result<SyncOutcome> {
     progress.emit("  First sync — registering agent and uploading snapshot...");
@@ -1100,6 +1158,7 @@ fn execute_first_sync(
                 temp_alf,
                 snapshot_path,
                 /* recovered: */ true,
+                edits,
                 progress,
             );
             return result;
@@ -1129,6 +1188,8 @@ fn execute_first_sync(
         recovered: false,
         resnapshot: false,
         snapshot_path: snapshot_path.to_path_buf(),
+        edits: None,
+        wrote: Vec::new(),
     })
 }
 
@@ -1143,6 +1204,7 @@ fn execute_delta(
     temp_alf: &Path,
     snapshot_path: &Path,
     recovered: bool,
+    edits: &mut Edits,
     progress: Progress,
 ) -> Result<SyncOutcome> {
     progress.emit(&format!(
@@ -1167,12 +1229,14 @@ fn execute_delta(
         let mut reader = AlfReader::new(Cursor::new(alf_bytes))?;
         reader.read_all_memory()?
     };
-    let reconciled = alf_core::reconcile::reconcile(&prev_records, exported_records);
+    let reconciled = edits.match_records(&prev_records, exported_records);
     let effective_bytes: std::borrow::Cow<'_, [u8]> = if reconciled.rewritten {
         progress.emit(&format!(
             "  Reconciled memory identities: {} carried, {} updated in place, {} new, {} removed",
             reconciled.stats.carried,
-            reconciled.stats.heading_matched + reconciled.stats.id_matched,
+            reconciled.stats.hint_matched
+                + reconciled.stats.heading_matched
+                + reconciled.stats.id_matched,
             reconciled.stats.created,
             reconciled.stats.deleted
         ));
@@ -1202,6 +1266,19 @@ fn execute_delta(
     let curr_identity = curr_reader.read_identity()?;
     let curr_principals = curr_reader.read_principals()?;
 
+    edits.check(
+        Layers {
+            memory: &prev_records,
+            identity: prev_identity.as_ref(),
+            principals: prev_principals.as_ref(),
+        },
+        Layers {
+            memory: &curr_records,
+            identity: curr_identity.as_ref(),
+            principals: curr_principals.as_ref(),
+        },
+    );
+
     // WP3: arbitrary tracked files (added via `alf add`) are opaque bytes the
     // delta format can't carry. If any tracked file — or the include list / sync
     // log — changed vs the base snapshot, upload a full snapshot instead of a
@@ -1213,6 +1290,14 @@ fn execute_delta(
         let upload = client
             .upload_snapshot(agent_id, effective_bytes.as_ref())
             .map_err(wrap_upload)?;
+        fault_after_upload();
+        let sync = SyncRef {
+            kind: "snapshot".into(),
+            sequence: upload.sequence,
+            id: upload.snapshot_id,
+        };
+        edits.settle(Some(&sync), progress);
+        fault("after_settle");
         persist_local(agent_id, upload.sequence, temp_alf, snapshot_path)?;
         return Ok(SyncOutcome {
             sequence: upload.sequence,
@@ -1222,6 +1307,8 @@ fn execute_delta(
             recovered,
             resnapshot: true,
             snapshot_path: snapshot_path.to_path_buf(),
+            edits: None,
+            wrote: Vec::new(),
         });
     }
 
@@ -1247,6 +1334,7 @@ fn execute_delta(
         && raw_changed.is_empty()
         && raw_deleted.is_empty()
     {
+        edits.settle(None, progress);
         return Ok(SyncOutcome {
             sequence: base_sequence,
             delta: false,
@@ -1255,6 +1343,8 @@ fn execute_delta(
             recovered,
             resnapshot: false,
             snapshot_path: snapshot_path.to_path_buf(),
+            edits: None,
+            wrote: Vec::new(),
         });
     }
 
@@ -1405,6 +1495,16 @@ fn execute_delta(
     let upload = client
         .push_delta(agent_id, base_sequence, &delta_bytes)
         .map_err(wrap_upload)?;
+    fault_after_upload();
+    // Before the base: after a crash between the two, the next sync can still
+    // report which sync carried the edits.
+    let sync = SyncRef {
+        kind: "delta".into(),
+        sequence: upload.sequence,
+        id: upload.delta_id,
+    };
+    edits.settle(Some(&sync), progress);
+    fault("after_settle");
 
     persist_local(agent_id, upload.sequence, temp_alf, snapshot_path)?;
 
@@ -1431,6 +1531,8 @@ fn execute_delta(
         recovered,
         resnapshot: false,
         snapshot_path: snapshot_path.to_path_buf(),
+        edits: None,
+        wrote: Vec::new(),
     })
 }
 
@@ -1575,6 +1677,16 @@ mod tests {
             snapshot_path: "/x/base.alf".into(),
             no_changes: false,
             recovered: false,
+            edits: Some(EditsSummary {
+                fetched: 1,
+                items: vec![crate::schema::EditItem {
+                    edit_id: Uuid::nil(),
+                    status: crate::schema::EditStatus::NeedsReview,
+                    target_key: None,
+                    reason: None,
+                }],
+                ..Default::default()
+            }),
             agent: SyncAgentRef {
                 runtime_agent: "main".into(),
                 alf_agent_id: Uuid::nil(),

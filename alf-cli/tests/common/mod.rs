@@ -44,6 +44,48 @@ struct BackendState {
     /// Restore-plan fetches — the observable for "an auto-recover attempt
     /// actually pulled the cloud base" in the E7 park test.
     restore_fetches: u64,
+    /// How the service answers the two routes for approved edits.
+    curation: Curation,
+    edits: Vec<MockEdit>,
+    /// (kind, id, sequence) of each stored snapshot and delta.
+    syncs: Vec<(String, String, u64)>,
+    fail_results: bool,
+    /// The most edits in one answer.
+    page: Option<usize>,
+    /// "METHOD path" of each request.
+    requests: Vec<String>,
+}
+
+/// How the service answers the routes for approved edits.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Curation {
+    /// An older site: 404 with the detail `unknown route`.
+    #[default]
+    UnknownRoute,
+    /// An older cloud: the gateway refuses the route with 403.
+    Gateway,
+    On,
+    /// 500 for each request.
+    Broken,
+    /// 200 with a body that is not JSON.
+    NoJson,
+    /// The connection ends with no answer. The service stores the results.
+    NoAnswer,
+    /// 404 `not_found` for the agent.
+    NoAgent,
+}
+
+/// One edit in the service.
+#[derive(Clone, Debug)]
+pub struct MockEdit {
+    pub agent: String,
+    pub id: String,
+    /// The edit as the host gets it.
+    pub body: Value,
+    pub state: String,
+    pub fetched: bool,
+    /// The first valid result.
+    pub result: Option<Value>,
 }
 
 /// A running mock backend. Dropping it stops the server thread.
@@ -160,6 +202,13 @@ impl MockBackend {
         }
     }
 
+    /// Undo [`Self::bump_sequence`].
+    pub fn unbump_sequence(&self, agent_id: &str) {
+        if let Some(a) = self.state.lock().unwrap().agents.get_mut(agent_id) {
+            a.latest_sequence -= 1;
+        }
+    }
+
     /// The agent's current cloud head sequence, if registered.
     pub fn latest_sequence(&self, agent_id: &str) -> Option<u64> {
         self.state
@@ -195,6 +244,62 @@ impl MockBackend {
             .agents
             .get(agent_id)
             .and_then(|agent| agent.snapshot.as_ref().map(|_| agent.snapshot_sequence))
+    }
+
+    pub fn set_curation(&self, curation: Curation) {
+        self.state.lock().unwrap().curation = curation;
+    }
+
+    pub fn set_page(&self, edits: usize) {
+        self.state.lock().unwrap().page = Some(edits);
+    }
+
+    /// Add an approved edit.
+    pub fn add_edit(&self, agent_id: &str, body: Value) {
+        self.state.lock().unwrap().edits.push(MockEdit {
+            agent: agent_id.to_string(),
+            id: body["id"].as_str().unwrap_or_default().to_string(),
+            body,
+            state: "approved".into(),
+            fetched: false,
+            result: None,
+        });
+    }
+
+    pub fn cancel_edit(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let edit = state.edits.iter_mut().find(|e| e.id == id).unwrap();
+        edit.state = "canceled".into();
+    }
+
+    pub fn edit(&self, id: &str) -> MockEdit {
+        let state = self.state.lock().unwrap();
+        state.edits.iter().find(|e| e.id == id).cloned().unwrap()
+    }
+
+    /// Give an edit another base than the text of its target.
+    pub fn set_base_hash(&self, id: &str, hash: &str) {
+        let mut state = self.state.lock().unwrap();
+        let edit = state.edits.iter_mut().find(|e| e.id == id).unwrap();
+        edit.body["base_hash"] = json!(hash);
+    }
+
+    /// 500 for each request that sends results.
+    pub fn fail_results(&self, on: bool) {
+        self.state.lock().unwrap().fail_results = on;
+    }
+
+    /// The requests since the last call.
+    pub fn take_requests(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.lock().unwrap().requests)
+    }
+
+    /// The stored snapshot and deltas of the agent.
+    pub fn archives(&self, agent_id: &str) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let state = self.state.lock().unwrap();
+        let agent = &state.agents[agent_id];
+        let deltas = agent.deltas.iter().map(|(_, bytes)| bytes.clone());
+        (agent.snapshot.clone().unwrap(), deltas.collect())
     }
 
     /// How many deltas the agent has accumulated.
@@ -351,12 +456,23 @@ fn route(req: &Request, state: &Arc<Mutex<BackendState>>, addr: SocketAddr) -> V
         }
     }
 
+    let request = format!("{} {}", req.method, req.path);
+    state.lock().unwrap().requests.push(request);
     let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();
     match (req.method.as_str(), segments.as_slice()) {
         ("POST", ["agents"]) => register_agent(req, state),
         ("GET", ["agents", id]) => get_agent(id, state),
         ("PUT", ["agents", id, "snapshot"]) => put_snapshot(id, req, state),
         ("POST", ["agents", id, "deltas"]) => post_delta(id, req, state),
+        ("GET", ["agents", id, "edits", "pending"]) => {
+            edits_route(state, |state| pending_edits(id, state))
+        }
+        ("POST", ["agents", _, "edits", "results"]) if state.lock().unwrap().fail_results => {
+            json_response(500, "Error", &json!({"error": "internal"}))
+        }
+        ("POST", ["agents", id, "edits", "results"]) => {
+            edits_route(state, |state| edit_results(id, req, state))
+        }
         ("GET", ["agents", id, "restore"]) => get_restore(id, req, state, addr),
         _ => json_response(404, "Not Found", &json!({"error": "no route"})),
     }
@@ -395,6 +511,130 @@ fn register_agent(req: &Request, state: &Arc<Mutex<BackendState>>) -> Vec<u8> {
     )
 }
 
+/// Answer a request about edits as [`Curation`] says.
+fn edits_route(
+    state: &Arc<Mutex<BackendState>>,
+    route: impl FnOnce(&mut BackendState) -> Value,
+) -> Vec<u8> {
+    let mut state = state.lock().unwrap();
+    let not_found = |detail| {
+        let body = json!({"error": "not_found", "detail": detail});
+        json_response(404, "Not Found", &body)
+    };
+    match state.curation {
+        Curation::On => json_response(200, "OK", &route(&mut state)),
+        Curation::NoAnswer => {
+            route(&mut state);
+            Vec::new()
+        }
+        Curation::UnknownRoute => not_found("unknown route"),
+        Curation::NoAgent => not_found("agent"),
+        Curation::Gateway => json_response(
+            403,
+            "Forbidden",
+            &json!({"message": "Missing Authentication Token"}),
+        ),
+        Curation::Broken => json_response(500, "Error", &json!({"error": "internal"})),
+        Curation::NoJson => http(200, "OK", &[], b"<html>"),
+    }
+}
+
+fn pending_edits(agent: &str, state: &mut BackendState) -> Value {
+    let page = state.page.unwrap_or(usize::MAX);
+    let mut waiting: Vec<&mut MockEdit> = state
+        .edits
+        .iter_mut()
+        .filter(|e| e.agent == agent && e.state == "approved")
+        .collect();
+    let more = waiting.len() > page;
+    waiting.truncate(page);
+    let edits: Vec<Value> = waiting
+        .into_iter()
+        .map(|edit| {
+            edit.fetched = true;
+            edit.body.clone()
+        })
+        .collect();
+    json!({"curation_enabled": true, "edits": edits, "more": more})
+}
+
+/// The checks of the real route.
+fn edit_results(agent: &str, req: &Request, state: &mut BackendState) -> Value {
+    let body: Value = serde_json::from_slice(&req.body).expect("the results are JSON");
+    let latest = state.agents[agent].latest_sequence;
+    let (mut recorded, mut ignored) = (Vec::new(), Vec::new());
+    for result in body["results"].as_array().expect("a list of results") {
+        let id = result["edit_id"].as_str().unwrap();
+        let known = state.edits.iter().position(|e| e.id == id);
+        let edit = known.map(|i| &state.edits[i]).filter(|e| e.agent == agent);
+        match check_result(result, edit, latest, &state.syncs) {
+            Ok(()) => {
+                let status = result["status"].as_str().unwrap().to_string();
+                if status != "applied" {
+                    for note in state.edits.iter_mut().filter(|e| e.body["note_for"] == id) {
+                        if note.state == "approved" {
+                            note.state = "canceled".into();
+                        }
+                    }
+                }
+                let edit = &mut state.edits[known.unwrap()];
+                edit.result = Some(result.clone());
+                if edit.state == "approved" {
+                    edit.state = status;
+                }
+                recorded.push(id);
+            }
+            Err(reason) => ignored.push(json!({"edit_id": id, "reason": reason})),
+        }
+    }
+    json!({"recorded": recorded, "ignored": ignored})
+}
+
+fn check_result(
+    result: &Value,
+    edit: Option<&MockEdit>,
+    latest: u64,
+    syncs: &[(String, String, u64)],
+) -> Result<(), &'static str> {
+    let is_hash = |value: &Value| {
+        let hex = value.as_str().and_then(|h| h.strip_prefix("sha256:"));
+        hex.is_some_and(|h| h.len() == 64)
+    };
+    let edit = edit.ok_or("unknown_edit")?;
+    if !edit.fetched {
+        return Err("not_fetched");
+    }
+    if edit.result.is_some() {
+        return Err("already_recorded");
+    }
+    match result["status"].as_str().unwrap() {
+        "applied" => {
+            if !result["written_hash"].is_null() && !is_hash(&result["written_hash"]) {
+                return Err("bad_written_hash");
+            }
+            if result["target_key"].is_null() {
+                return Err("bad_target_key");
+            }
+            let sync = &result["sync"];
+            if sync.is_null() {
+                return Ok(());
+            }
+            let sequence = sync["sequence"].as_u64().unwrap();
+            let id = sync["id"].as_str().unwrap();
+            if sequence > latest {
+                return Err("sequence_too_high");
+            }
+            let known = syncs
+                .iter()
+                .any(|(k, i, s)| sync["kind"] == **k && i == id && *s == sequence);
+            known.then_some(()).ok_or("unknown_sync")
+        }
+        "needs_review" if !is_hash(&result["current_hash"]) => Err("bad_current_hash"),
+        "needs_review" | "failed" => Ok(()),
+        _ => Err("unknown_status"),
+    }
+}
+
 fn get_agent(id: &str, state: &Arc<Mutex<BackendState>>) -> Vec<u8> {
     let st = state.lock().unwrap();
     match st.agents.get(id) {
@@ -427,12 +667,16 @@ fn put_snapshot(id: &str, req: &Request, state: &Arc<Mutex<BackendState>>) -> Ve
     a.snapshot_sequence = a.latest_sequence;
     a.snapshot = Some(req.body.clone());
     a.deltas.clear();
+    let sequence = a.latest_sequence;
+    let sync_id = format!("00000000-0000-0000-0001-{sequence:012}");
+    st.syncs
+        .push(("snapshot".into(), sync_id.clone(), sequence));
     json_response(
         201,
         "Created",
         &json!({
-            "snapshot_id": "00000000-0000-0000-0000-000000000001",
-            "sequence": a.latest_sequence, "size_bytes": req.body.len()
+            "snapshot_id": sync_id,
+            "sequence": sequence, "size_bytes": req.body.len()
         }),
     )
 }
@@ -462,12 +706,15 @@ fn post_delta(id: &str, req: &Request, state: &Arc<Mutex<BackendState>>) -> Vec<
     }
     a.latest_sequence += 1;
     a.deltas.push((a.latest_sequence, req.body.clone()));
+    let sequence = a.latest_sequence;
+    let sync_id = format!("00000000-0000-0000-0002-{sequence:012}");
+    st.syncs.push(("delta".into(), sync_id.clone(), sequence));
     json_response(
         201,
         "Created",
         &json!({
-            "delta_id": "00000000-0000-0000-0000-000000000002",
-            "sequence": a.latest_sequence, "size_bytes": req.body.len()
+            "delta_id": sync_id,
+            "sequence": sequence, "size_bytes": req.body.len()
         }),
     )
 }

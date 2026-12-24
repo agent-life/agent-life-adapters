@@ -1762,6 +1762,52 @@ fn alf_sync_success_roundtrip_uploads_snapshot_then_delta() {
     conv.finish();
 }
 
+/// An approved edit through the MCP server: `alf_sync` applies and reports it, and
+/// `alf_status` shows the state of the edits.
+#[test]
+fn alf_sync_applies_an_approved_edit() {
+    let backend = common::MockBackend::start();
+    let mut conv = Conversation::start_with_backend(&backend.url());
+    let sync = conv.call(3, "alf_sync", json!({}));
+    assert_success(&sync, "alf_sync", &conv.schema_for("alf_sync"));
+
+    let (snapshot, _) = backend.archives(TOY_AGENT_ID);
+    let mut reader = alf_core::AlfReader::new(std::io::Cursor::new(snapshot)).unwrap();
+    let records = reader.read_all_memory().unwrap();
+    let record = records
+        .iter()
+        .find(|r| r.memory_type != alf_core::MemoryType::Episodic)
+        .expect("a record that an edit can change");
+    let heading = record.content.lines().next().unwrap();
+    let content = format!("{heading}\n\nThe text of the edit.");
+    let edit = "0193f1c2-5d0e-7a40-9c1e-000000000001";
+    backend.set_curation(common::Curation::On);
+    backend.add_edit(
+        TOY_AGENT_ID,
+        json!({
+            "id": edit, "layer": "memory", "operation": "update", "target_key": record.id,
+            "content": content, "content_hash": alf_core::content_hash(&content),
+            "base_hash": alf_core::content_hash(&record.content), "note_for": null
+        }),
+    );
+
+    let sync = conv.call(4, "alf_sync", json!({}));
+    assert_success(&sync, "alf_sync", &conv.schema_for("alf_sync"));
+    let edits = &sync["structuredContent"]["edits"];
+    assert_eq!(edits["applied"], 1, "{edits}");
+    assert_eq!(edits["reported"], 1, "{edits}");
+    assert_eq!(edits["items"][0]["edit_id"], edit);
+    assert_eq!(edits["items"][0]["target_key"], json!(record.id));
+    assert_eq!(backend.edit(edit).state, "applied");
+
+    let status = conv.call(5, "alf_status", json!({}));
+    assert_success(&status, "alf_status", &conv.schema_for("alf_status"));
+    let edits = &status["structuredContent"]["agents"][0]["edits"];
+    assert_eq!(edits["unreported_results"], 0);
+    assert!(edits["last_checked_at"].is_string());
+    conv.finish();
+}
+
 /// RF-004: production snapshot rollover retains the service head instead of
 /// incrementing it. `sync --recover` must stamp that head into the local base,
 /// then the next delta must be accepted against it.

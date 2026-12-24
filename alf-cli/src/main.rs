@@ -7,6 +7,7 @@ mod api_client;
 mod commands;
 mod config;
 mod context;
+mod curation;
 mod discovery;
 mod errors;
 mod fs_private;

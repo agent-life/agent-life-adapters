@@ -7,6 +7,8 @@
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
+
+use rusqlite::Connection;
 use tempfile::TempDir;
 
 /// Point `HOME` at a clean temp dir for the whole test process, set exactly
@@ -73,4 +75,34 @@ pub fn make_markdown_home(root: &Path) -> std::path::PathBuf {
     .unwrap();
 
     root.to_path_buf()
+}
+
+/// The `brain.db` schema that ZeroClaw 0.8.2 wrote. It has no private rows.
+pub const V082: &str = include_str!("../../testkit/captured/brain.db.schema.sql");
+/// The `brain.db` schema that ZeroClaw 0.9.1 wrote.
+pub const V091: &str = include_str!("../../testkit/captured/brain.db.schema-0.9.1.sql");
+
+/// Make a `brain.db` in WAL mode with the agents `a` and `b` and one shared
+/// memory for each. While the returned connection is open, the rows are only in
+/// the WAL file.
+pub fn make_brain_db(file: &Path, schema: &str) -> Connection {
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let db = Connection::open(file).unwrap();
+    // SQLite makes the shadow tables of the full-text index itself.
+    let ddl: Vec<&str> = schema
+        .lines()
+        .filter(|line| !line.contains("EXISTS 'memories_fts_"))
+        .collect();
+    db.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+    db.execute_batch(&ddl.join("\n")).unwrap();
+    db.execute_batch(
+        "INSERT INTO agents VALUES ('id-a', 'a', '2026-01-01'), ('id-b', 'b', '2026-01-02'); \
+         INSERT INTO memories (id, key, content, created_at, updated_at, agent_id) VALUES \
+         ('00000000-0000-0000-0000-00000000000a', 'deploy', 'shared of a', \
+          '2026-01-15T10:00:00Z', '2026-01-15T10:00:00Z', 'id-a'), \
+         ('00000000-0000-0000-0000-00000000000b', 'deploy', 'shared of b', \
+          '2026-01-15T10:00:00Z', '2026-01-15T10:00:00Z', 'id-b')",
+    )
+    .unwrap();
+    db
 }

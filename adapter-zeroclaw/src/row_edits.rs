@@ -232,23 +232,17 @@ impl AgentRows {
         row_alf_id(native_id, self.alf_agent_id).to_string()
     }
 
-    /// The rows of this agent, as the export selects them.
+    /// The rows of this agent: the ones that the export selects, and the private
+    /// ones.
     fn rows(&self, conn: &Connection) -> Result<Vec<Row>> {
         let agents = brain_db::read_agents(conn)?;
         let Some(agent_id) = bound_agent_id(&agents, &self.alias, self.runtime_id.as_deref())
         else {
             return Ok(Vec::new());
         };
-        // ZeroClaw 0.8.2 has no such column.
-        let has_private = conn
-            .prepare("SELECT 1 FROM pragma_table_info('memories') WHERE name = 'principal_id'")?
-            .exists([])?;
-        let private = match has_private {
-            true => "principal_id IS NOT NULL",
-            false => "0",
-        };
+        let shared = brain_db::shared_condition(conn)?;
         let mut statement = conn.prepare(&format!(
-            "SELECT id, key, content, category, coalesce(superseded_by, '') <> '', {private} \
+            "SELECT id, key, content, category, coalesce(superseded_by, '') <> '', NOT ({shared}) \
              FROM memories WHERE agent_id = ?1"
         ))?;
         let rows = statement

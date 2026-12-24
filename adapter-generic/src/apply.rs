@@ -307,13 +307,14 @@ impl<'a> Store<'a> {
         let current = found.map(|f| self.files[f].text.as_str());
 
         let records = split(current.unwrap_or_default());
-        if let Some(index) = markdown::find_section(&records, content) {
+        let texts = records.iter().map(|r| r.content.as_str());
+        if let Some(index) = markdown::find_section(texts, content, split) {
             return Ok(Outcome::AlreadyApplied {
                 target_key: record_ids(self.agent_id, &path, &records)[index].to_string(),
                 written_hash: Some(content_hash(&records[index].content)),
             });
         }
-        let section = markdown::new_section(content);
+        let section = markdown::new_section(content, split);
         let text = markdown::add_section(current.unwrap_or_default(), &section, split)?;
         if let Some(outcome) = self.write_new(&path, current, &text)? {
             return Ok(outcome);

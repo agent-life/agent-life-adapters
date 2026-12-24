@@ -16,10 +16,13 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use chrono::Utc;
 
+use alf_core::curation::files::check_target;
 use alf_core::{AlfReader, ArchiveEnumeration, FileEntry, RestoreMode, VaultKey};
 mod structured_import;
 
-use crate::brain_db::{self, ArchivedAgent, BrainDbSchema, NativeRow};
+use crate::agent_files::own_paths;
+use crate::brain_db::{self, ArchivedAgent, BrainDbSchema, NativeRow, SIDECARS};
+use crate::export::{slice_target_for, SliceTarget};
 use crate::ImportReport;
 
 // ---------------------------------------------------------------------------
@@ -72,7 +75,17 @@ pub fn import(
     fs::create_dir_all(workspace)?;
     fs::create_dir_all(workspace.join("memory"))?;
     if has_raw {
-        restore_raw_sources(&mut alf, &install_root, raw_prefix, &file_names)?;
+        let alias = archived_agent(&manifest).map(|agent| agent.alias);
+        let alias = alias.or_else(|| match slice_target_for(workspace, &install_root) {
+            SliceTarget::Bound { alias, .. } => Some(alias),
+            SliceTarget::Sole => None,
+        });
+        // The folder of the agent on this host, not the one of the archive.
+        let raw_toml = fs::read_to_string(install_root.join("config.toml")).unwrap_or_default();
+        let own = alias.map_or(Vec::new(), |alias| {
+            own_paths(&install_root, &raw_toml, &alias)
+        });
+        restore_raw_sources(&mut alf, &install_root, raw_prefix, &file_names, &own)?;
     } else {
         warnings.push(
             "No raw/zeroclaw/ sources in archive — reconstructing from structured data."
@@ -195,6 +208,13 @@ pub fn import(
                 "Restored {} memory row(s) to agent '{}' in brain.db ({mode_label} mode).",
                 outcome.rows_written, archived.alias
             ));
+            if outcome.kept_private > 0 {
+                warnings.push(format!(
+                    "Kept {} private memory row(s) of this host, which the archive holds as \
+                     shared.",
+                    outcome.kept_private
+                ));
+            }
             if outcome.bootstrapped {
                 warnings.push(format!(
                     "Created brain.db at {} from the captured schema.",
@@ -452,10 +472,22 @@ fn restore_raw_sources<R: std::io::Read + std::io::Seek>(
     install_root: &Path,
     prefix: &str,
     file_names: &[String],
+    own: &[String],
 ) -> Result<()> {
     // Everything an export captured (config.toml, SOUL.md, memory/*, …) was
     // taken relative to the install root; restore it back at the explicit root
     // selected by the import boundary.
+
+    // The WAL files of the archive whose database the host already has. SQLite
+    // would write their pages into the database of the host.
+    let foreign_wal: Vec<&String> = file_names
+        .iter()
+        .filter(|name| {
+            let relative = name.strip_prefix(prefix).unwrap_or_default();
+            let main = SIDECARS.iter().find_map(|s| relative.strip_suffix(s));
+            main.is_some_and(|main| install_root.join(main).exists())
+        })
+        .collect();
 
     let mut total_bytes: u64 = 0;
     for name in file_names {
@@ -481,7 +513,12 @@ fn restore_raw_sources<R: std::io::Read + std::io::Seek>(
         // live install / other agents, and the archived config.toml is redacted
         // (overwriting it would drop the running secrets). A fresh restore (new
         // machine) has none of these, so it still gets the full workspace.
-        if target.exists() {
+        // The files in the own folder of the agent do come back. ZeroClaw writes
+        // its templates there when the agent first runs.
+        let replace = own.iter().any(|path| path == relative)
+            && relative.contains('/')
+            && check_target(install_root, relative).is_ok();
+        if (target.exists() && !replace) || foreign_wal.contains(&name) {
             continue;
         }
 

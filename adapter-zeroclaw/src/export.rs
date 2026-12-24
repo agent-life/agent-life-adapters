@@ -22,6 +22,7 @@ use alf_core::{
 
 use alf_core::{AgentBinding, MemorySource};
 
+use crate::agent_files::{self, AgentFiles, MEMORY_FILE};
 use crate::brain_db;
 use crate::config_parser::{self, MemoryBackend, ZeroClawConfig};
 use crate::identity_parser;
@@ -225,16 +226,23 @@ enum RawContent {
 }
 
 /// What `enumerate_raw` returns: the raw entries (each paired with where its
-/// bytes come from), the `.alfignore` exclusion count, any warnings, and the
-/// tracked-but-missing include paths.
-type RawEnumeration = (Vec<(FileEntry, RawContent)>, u32, Vec<String>, Vec<String>);
+/// bytes come from), the `.alfignore` exclusion count, any warnings, the
+/// tracked-but-missing include paths, and the files that alf leaves out so that
+/// they stay private, with the reason.
+type RawEnumeration = (
+    Vec<(FileEntry, RawContent)>,
+    u32,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+);
 
 /// Load `<workspace>/.alfignore` into a gitignore matcher.
 ///
 /// A missing file yields an empty matcher (nothing excluded) and no warning.
 /// A malformed file also yields an empty matcher plus a warning — filtering is
 /// skipped rather than failing the export.
-fn load_alfignore(workspace: &Path) -> (Gitignore, Vec<String>) {
+pub(crate) fn load_alfignore(workspace: &Path) -> (Gitignore, Vec<String>) {
     let path = workspace.join(".alfignore");
     if !path.is_file() {
         return (Gitignore::empty(), Vec::new());
@@ -259,7 +267,7 @@ fn load_alfignore(workspace: &Path) -> (Gitignore, Vec<String>) {
 }
 
 /// Whether a workspace-relative path is excluded by the `.alfignore` matcher.
-fn is_alfignored(matcher: &Gitignore, rel: &str) -> bool {
+pub(crate) fn is_alfignored(matcher: &Gitignore, rel: &str) -> bool {
     matcher
         .matched_path_or_any_parents(rel, /* is_dir = */ false)
         .is_ignore()
@@ -268,18 +276,29 @@ fn is_alfignored(matcher: &Gitignore, rel: &str) -> bool {
 /// Enumerate every raw-source entry alongside the location of its bytes.
 ///
 /// Two buckets, deliberately treated differently by `.alfignore`:
-/// - **Filterable** — the workspace-relative [`ROOT_FILES`] and `memory/**`.
+/// - **Filterable** — the workspace-relative [`ROOT_FILES`] and `memory/**`, and
+///   the files in the own folder of the agent ([`AgentFiles`]).
 ///   `.alfignore` patterns (which are workspace-relative) apply to these.
 /// - **Unfilterable** — the synthesized, redacted `config.toml` and the AIEOS
 ///   `identity.json` (which may live outside the workspace entirely). A
 ///   workspace-relative `.alfignore` pattern cannot meaningfully address these,
 ///   so they are always included, never matched, and never counted.
-fn enumerate_raw(install: &Path, config: &ZeroClawConfig) -> RawEnumeration {
+///
+/// `alias` is the exported agent, when it is known.
+fn enumerate_raw(
+    install: &Path,
+    config: &ZeroClawConfig,
+    alias: Option<&str>,
+    agent_files: &AgentFiles,
+) -> RawEnumeration {
     let workspace = install;
     let (matcher, mut warnings) = load_alfignore(workspace);
     let mut entries: Vec<(FileEntry, RawContent)> = Vec::new();
-    let mut excluded: u32 = 0;
+    let mut excluded: u32 = agent_files.ignored;
     let mut missing_includes: Vec<String> = Vec::new();
+    let mut left_out: Vec<String> = Vec::new();
+    let private_database =
+        |rel: &str| format!("{rel} is not in the backup: this database can hold private memories");
 
     // config.toml — synthesized & redacted; unfilterable.
     let redacted = config_parser::redact_secrets(&config.raw_toml).into_bytes();
@@ -319,6 +338,19 @@ fn enumerate_raw(install: &Path, config: &ZeroClawConfig) -> RawEnumeration {
         entries.push((
             FileEntry {
                 path: name.to_string(),
+                size,
+            },
+            RawContent::Disk(path),
+        ));
+    }
+
+    // The files in the own folder of the agent.
+    for (_, rel) in &agent_files.own {
+        let path = workspace.join(rel);
+        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        entries.push((
+            FileEntry {
+                path: rel.clone(),
                 size,
             },
             RawContent::Disk(path),
@@ -369,6 +401,10 @@ fn enumerate_raw(install: &Path, config: &ZeroClawConfig) -> RawEnumeration {
                 excluded += 1;
                 continue;
             }
+            if brain_db::may_hold_private_rows(&abs) {
+                left_out.push(private_database(&rel));
+                continue;
+            }
             let size = fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
             entries.push((FileEntry { path: rel, size }, RawContent::Disk(abs)));
         }
@@ -409,6 +445,15 @@ fn enumerate_raw(install: &Path, config: &ZeroClawConfig) -> RawEnumeration {
             excluded += 1;
             continue;
         }
+        // The agents of the install share the list.
+        let owner = agent_files::owner(&rel);
+        if alias.is_some() && owner.is_some() && owner != alias {
+            continue;
+        }
+        if brain_db::may_hold_private_rows(&abs) {
+            left_out.push(private_database(&rel));
+            continue;
+        }
         let size = fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
         entries.push((
             FileEntry {
@@ -443,7 +488,7 @@ fn enumerate_raw(install: &Path, config: &ZeroClawConfig) -> RawEnumeration {
         }
     }
 
-    (entries, excluded, warnings, missing_includes)
+    (entries, excluded, warnings, missing_includes, left_out)
 }
 
 /// Enumerate the workspace files an export would preserve as raw sources.
@@ -453,7 +498,11 @@ fn enumerate_raw(install: &Path, config: &ZeroClawConfig) -> RawEnumeration {
 pub fn enumerate(workspace: &Path) -> Result<EnumerationResult> {
     let zc_home = zeroclaw_home(workspace);
     let config = load_config(&zc_home)?;
-    let (entries, excluded, warnings, missing_includes) = enumerate_raw(&zc_home, &config);
+    let alias = sole_alias(&slice_target_for(workspace, &zc_home), &zc_home);
+    let agent_files = AgentFiles::find(&zc_home, &config.raw_toml, alias.as_deref());
+    let (entries, excluded, mut warnings, missing_includes, left_out) =
+        enumerate_raw(&zc_home, &config, alias.as_deref(), &agent_files);
+    warnings.extend(left_out);
     Ok(EnumerationResult {
         files: entries.into_iter().map(|(fe, _)| fe).collect(),
         excluded_by_alfignore: excluded,
@@ -480,10 +529,6 @@ pub fn enumerate_workspace(workspace: &Path) -> Result<WorkspaceEnumeration> {
     }
 
     let config = load_config(&zc_home)?;
-    let (entries, excluded, mut warnings, missing_includes) = enumerate_raw(&zc_home, &config);
-    let files: Vec<FileEntry> = entries.into_iter().map(|(fe, _)| fe).collect();
-    let total_size = files.iter().map(|f| f.size).sum();
-
     let agent_id = resolve_agent_id_readonly(&zc_home)?;
     let detected_name = identity_parser::detect_agent_name(&zc_home, &config);
     let runtime_version = detect_zeroclaw_version(&zc_home);
@@ -495,10 +540,19 @@ pub fn enumerate_workspace(workspace: &Path) -> Result<WorkspaceEnumeration> {
         &target,
         runtime_version.as_deref(),
     )?;
+    let (entries, excluded, mut warnings, missing_includes, left_out) = enumerate_raw(
+        &zc_home,
+        &config,
+        slice.agent.as_deref(),
+        &slice.agent_files,
+    );
+    let files: Vec<FileEntry> = entries.into_iter().map(|(fe, _)| fe).collect();
+    let total_size = files.iter().map(|f| f.size).sum();
     // Match the real export path: the per-agent alias is the unique name a sync
     // would register (see the WP6 note in `export`), so a dry-run preview shows it.
     let agent_name = slice.provenance.alias.clone().unwrap_or(detected_name);
     warnings.extend(slice.warnings);
+    warnings.extend(left_out);
 
     // Surface (but do not prune — this is read-only) tracked files that have
     // gone missing, so a dry-run preview shows what `alf sync` would drop.
@@ -515,6 +569,7 @@ pub fn enumerate_workspace(workspace: &Path) -> Result<WorkspaceEnumeration> {
         excluded_by_alfignore: excluded,
         total_size,
         warnings,
+        private_memories_left_out: slice.private_rows,
     })
 }
 
@@ -601,7 +656,7 @@ pub(crate) fn load_config(zc_home: &Path) -> Result<ZeroClawConfig> {
 }
 
 /// Which agent's slice of the shared `brain.db` to export.
-enum SliceTarget {
+pub(crate) enum SliceTarget {
     /// The bound agent (from the mapping/binding): alias + optional runtime id.
     Bound { alias: String, id: Option<String> },
     /// Adhoc `-w` export: resolve the sole `agents` row; error on ambiguity.
@@ -621,12 +676,64 @@ struct MemorySlice {
     records: Vec<alf_core::MemoryRecord>,
     provenance: SliceProvenance,
     warnings: Vec<String>,
+    /// Private rows of the agent that `records` does not hold.
+    private_rows: u64,
+    /// The alias of the agent, when it is known. The provenance has it only for
+    /// a slice of `brain.db`.
+    agent: Option<String>,
+    agent_files: AgentFiles,
+}
+
+/// Read the memory of one agent: its slice of the memory backend, and the
+/// `MEMORY.md` in its own folder.
+fn read_memory_slice(
+    install: &Path,
+    config: &ZeroClawConfig,
+    alf_agent_id: Uuid,
+    target: &SliceTarget,
+    runtime_version: Option<&str>,
+) -> Result<MemorySlice> {
+    let mut slice = read_backend_slice(install, config, alf_agent_id, target, runtime_version)?;
+    slice.agent = slice
+        .provenance
+        .alias
+        .clone()
+        .or_else(|| sole_alias(target, install));
+    slice.agent_files = AgentFiles::find(install, &config.raw_toml, slice.agent.as_deref());
+    slice.warnings.append(&mut slice.agent_files.warnings);
+    if let Some(path) = slice.agent_files.own_path(MEMORY_FILE) {
+        match markdown_parser::agent_memory_records(
+            &install.join(path),
+            alf_agent_id,
+            runtime_version,
+        ) {
+            Ok(records) => slice.records.extend(records),
+            // The raw copy still holds the file.
+            Err(e) => slice
+                .warnings
+                .push(format!("{path} gives no memory records: {e:#}")),
+        }
+    }
+    Ok(slice)
+}
+
+/// The alias of the bound agent, else of the only enabled agent.
+fn sole_alias(target: &SliceTarget, install: &Path) -> Option<String> {
+    if let SliceTarget::Bound { alias, .. } = target {
+        return Some(alias.clone());
+    }
+    let agents = discover_agents(install).ok()?;
+    let mut enabled = agents.into_iter().filter(|agent| agent.default_enabled);
+    match (enabled.next(), enabled.next()) {
+        (Some(agent), None) => Some(agent.runtime_agent),
+        _ => None,
+    }
 }
 
 /// Read one agent's memory slice for the configured backend. For the SQLite
 /// backend this is a per-`agent_id` slice of the shared `brain.db` (WAL
 /// copy-read); markdown backends fall back to the markdown collector.
-fn read_memory_slice(
+fn read_backend_slice(
     install: &Path,
     config: &ZeroClawConfig,
     alf_agent_id: Uuid,
@@ -652,6 +759,9 @@ fn read_memory_slice(
             records,
             provenance: SliceProvenance::default(),
             warnings: Vec::new(),
+            private_rows: 0,
+            agent: None,
+            agent_files: AgentFiles::default(),
         });
     };
 
@@ -679,14 +789,18 @@ fn read_memory_slice(
     };
 
     let mut warnings = Vec::new();
+    let mut private_rows = 0;
     let records = match &zc_id {
-        Some(id) => sqlite_extractor::records_from_conn(
-            &copy.conn,
-            config,
-            alf_agent_id,
-            id,
-            runtime_version,
-        )?,
+        Some(id) => {
+            private_rows = sqlite_extractor::count_private_rows(&copy.conn, id)?;
+            sqlite_extractor::records_from_conn(
+                &copy.conn,
+                config,
+                alf_agent_id,
+                id,
+                runtime_version,
+            )?
+        }
         None => {
             if let Some(a) = &alias {
                 warnings.push(format!(
@@ -704,6 +818,9 @@ fn read_memory_slice(
             alias,
         },
         warnings,
+        private_rows,
+        agent: None,
+        agent_files: AgentFiles::default(),
     })
 }
 
@@ -725,7 +842,7 @@ pub(crate) fn bound_agent_id(
 /// Infer the slice target from a workspace path. A per-agent binding workspace
 /// is `<root>/agents/<alias>/workspace`, so dry-run (which has no binding) can
 /// still scope to that agent; anything else resolves the sole agent.
-fn slice_target_for(workspace: &Path, install: &Path) -> SliceTarget {
+pub(crate) fn slice_target_for(workspace: &Path, install: &Path) -> SliceTarget {
     if workspace.file_name().and_then(|n| n.to_str()) == Some("workspace") {
         if let Some(alias_dir) = workspace.parent() {
             let under_agents = alias_dir.parent() == Some(install.join("agents").as_path());
@@ -911,7 +1028,8 @@ fn export_impl(
         &target,
         runtime_version.as_deref(),
     )?;
-    let export_warnings = slice.warnings;
+    let mut export_warnings = slice.warnings;
+    let agent_files = slice.agent_files;
     let provenance = slice.provenance;
     // ALF agent names must be unique per tenant (service `agents_tenant_name_unique`).
     // Every agent in the shared brain.db exports from the same install root, so the
@@ -961,8 +1079,9 @@ fn export_impl(
     }
 
     // 5. Build other layers
-    let identity = identity_parser::parse_identity(install, &config, agent_id)?;
-    let principals = principals_parser::parse_principals(install, agent_id)?;
+    let identity = identity_parser::parse_identity(install, &agent_files, &config, agent_id)?;
+    let user_file = install.join(agent_files.path("USER.md"));
+    let principals = principals_parser::parse_principals(&user_file, agent_id)?;
 
     // Layer 4 = the agent's explicit ALF vault ONLY. ALF never captures a
     // runtime's own keystore (e.g. ZeroClaw `config.toml [secrets]`) — the
@@ -1079,8 +1198,9 @@ fn export_impl(
     }
 
     // Raw sources — `enumerate_raw` is the single source of truth for the set.
-    let (raw_entries, excluded_by_alfignore, _warnings, missing_includes) =
-        enumerate_raw(install, &config);
+    let (raw_entries, excluded_by_alfignore, _warnings, missing_includes, left_out) =
+        enumerate_raw(install, &config, slice.agent.as_deref(), &agent_files);
+    export_warnings.extend(left_out);
     let mut raw_source_names = Vec::with_capacity(raw_entries.len());
     for (entry, content) in raw_entries {
         let data = match content {
@@ -1111,6 +1231,7 @@ fn export_impl(
         excluded_by_alfignore,
         missing_includes,
         warnings: export_warnings,
+        private_memories_left_out: slice.private_rows,
     })
 }
 

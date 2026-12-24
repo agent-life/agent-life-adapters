@@ -30,7 +30,7 @@ use fs2::FileExt;
 use uuid::Uuid;
 
 use alf_core::curation::files::{check_target, replace_if_unchanged};
-use alf_core::curation::markdown::{as_stored, replace_text};
+use alf_core::curation::markdown::{as_stored, find_section, new_section, replace_text};
 use alf_core::{content_hash, Edit, EditResult, Layer, Operation, Outcome};
 
 use crate::config_parser::char_limits;
@@ -201,11 +201,18 @@ impl<'a> Store<'a> {
 
     /// Add an entry at the end of [`MEMORY`].
     fn create(&mut self, edit: &Edit) -> Result<Outcome> {
-        let new = new_entry(edit)?;
+        let mut new = new_entry(edit)?;
         check_target(self.home, MEMORY)?;
         let text = self.memory.as_deref().unwrap_or_default();
         let mut expected = split_entries(text);
-        if let Some(index) = expected.iter().position(|e| as_stored(e) == new) {
+        let stored: Vec<String> = expected.iter().map(|e| as_stored(e)).collect();
+        // The entry can have the form of `new_section`, when it was the first one.
+        let found = if split_entries(&new).len() > 1 {
+            find_section(stored.iter().map(String::as_str), &new, split_entries)
+        } else {
+            stored.iter().position(|e| *e == new)
+        };
+        if let Some(index) = found {
             return Ok(Outcome::AlreadyApplied {
                 target_key: record_ids(&expected)[index].to_string(),
                 written_hash: Some(content_hash(&expected[index])),
@@ -215,7 +222,13 @@ impl<'a> Store<'a> {
         let entries = hermes_entries(text);
         let result = match entries.last() {
             Some(last) => [&text[..last.end], SEPARATOR, &new, &text[last.end..]].concat(),
-            None => format!("{text}{new}"),
+            None => {
+                // Without a separator, the export splits the file at its headings.
+                if split_entries(&format!("{text}{new}")).len() > 1 {
+                    new = new_section(&new, split_entries);
+                }
+                format!("{text}{new}")
+            }
         };
         expected.push(new.clone());
         check_result(&result, &expected)?;

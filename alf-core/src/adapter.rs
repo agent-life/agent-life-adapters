@@ -40,6 +40,9 @@ pub struct ExportReport {
     /// Hermes adapter's "`~/.hermes/.env` has N keys not backed up; vault them
     /// with `alf vault add`" notice (D4). Empty for adapters that emit none.
     pub warnings: Vec<String>,
+    /// How many private memories stay on the host: ZeroClaw memories that belong
+    /// to one person. 0 for runtimes that have none.
+    pub private_memories_left_out: u64,
 }
 
 /// Summary of an import operation.
@@ -128,6 +131,8 @@ pub struct WorkspaceEnumeration {
     pub excluded_by_alfignore: u32,
     pub total_size: u64,
     pub warnings: Vec<String>,
+    /// As in [`ExportReport`].
+    pub private_memories_left_out: u64,
 }
 
 /// Result of enumerating an archive for a `restore --dry-run` preview.
@@ -618,6 +623,7 @@ mod tests {
                 excluded_by_alfignore: 0,
                 missing_includes: vec![],
                 warnings: vec![],
+                private_memories_left_out: 0,
             })
         }
 

@@ -554,9 +554,59 @@ fn text_that_one_entry_cannot_hold() {
     assert!(home
         .refuse_reason(update(record, headings))
         .contains("heading"));
+    // A code fence does not change, and the export splits at a heading in it.
     let home = Home::new(&[]);
-    assert!(home.refuse_reason(create(headings)).contains("heading"));
+    let code = "## A\n```\n## code\n```\n\n## B\n\ntwo";
+    assert!(home.refuse_reason(create(code)).contains("heading"));
     assert!(!home.path.join("memories").exists());
+}
+
+/// The first entry of a file has no separator, so its headings go down.
+#[test]
+fn create_a_first_entry_with_several_headings() {
+    let two = "## A\r\n\r\none\r\n\r\n## B\r\n\r\ntwo\r\n";
+    let lowered = "### A\n\none\n\n### B\n\ntwo";
+    for home in [Home::new(&[]), Home::with_memory("\n")] {
+        home.apply_one(create(two), MEMORY);
+        assert_eq!(home.export().records.len(), 1);
+        let text = home.text(MEMORY);
+        assert!(text.trim_start().starts_with("## Note 20"), "{text}");
+        assert!(text.ends_with(&format!("\n{lowered}")), "{text}");
+
+        // The next entry adds a separator, so it keeps its headings.
+        let other = "## A\n\none\n\n## B\n\nthree";
+        home.apply_one(create(other), MEMORY);
+        assert_eq!(home.text(MEMORY), format!("{text}\n§\n{other}"));
+        assert!(matches!(
+            home.refuse(create(two)),
+            Outcome::AlreadyApplied { .. }
+        ));
+    }
+
+    let home = Home::new(&[]);
+    home.apply_one(create("# T\n\n## A\n\none"), MEMORY);
+    assert_eq!(home.text(MEMORY), "## T\n\n### A\n\none");
+
+    // The second run on a later day.
+    let stored = format!("## Note 2020-01-31\n{lowered}");
+    let home = Home::with_memory(&stored);
+    let target_key = home.export().records[0].id.to_string();
+    let written_hash = Some(content_hash(&stored));
+    assert_eq!(
+        home.refuse(create(two)),
+        Outcome::AlreadyApplied {
+            target_key,
+            written_hash
+        }
+    );
+    // An entry with no heading gets none, so this is another text.
+    let home = Home::with_memory("## Note 2020-01-31\none");
+    home.apply_one(create("one"), MEMORY);
+
+    // A file with separators only: nothing splits at a heading.
+    let home = Home::with_memory("\n§\n");
+    home.apply_one(create("## A\n\none\n\n## B\n\ntwo"), MEMORY);
+    assert_eq!(home.text(MEMORY), "\n§\n## A\n\none\n\n## B\n\ntwo");
 }
 
 #[test]

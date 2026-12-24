@@ -494,10 +494,16 @@ fn rows_that_alf_does_not_change() {
             "INSERT INTO memories (id, key, content, created_at, updated_at, agent_id, \
              superseded_by, principal_id) VALUES \
              ('old', 'old', 'replaced', '', '', 'id-a', 'text-id', NULL), \
-             ('own', 'p|3:sam', 'of Sam', '', '', 'id-a', NULL, 'sam')",
+             ('00000000-0000-0000-0000-000000000009', 'p|3:sam', 'of Sam', '', '', 'id-a', \
+              NULL, 'sam')",
         )
         .unwrap();
-    let exported = install.export("a");
+    let mut exported = install.export("a");
+    // An older alf exported the private row.
+    let mut private = exported.with("hello").clone();
+    private.id = Uuid::from_u128(9);
+    private.content = "of Sam".to_string();
+    exported.records.push(private);
     for (content, part) in [
         ("hello", "category `conversation`"),
         ("met Sam", "category `episodic`"),
@@ -783,7 +789,8 @@ fn markdown_refusals() {
     let a = exported.with("## A\none\n");
     install.refuses("default", update(a, "no heading"), "level-2 heading");
     install.refuses("default", update(a, "## A\nx\n## B\ny"), "more than one");
-    // The export does not read MEMORY.md.
+    // The agent has no own MEMORY.md, and the export does not read this one.
+    install.write("MEMORY.md", "## Old\nx\n");
     install.refuses("default", create("## New\nx"), "MEMORY.md");
 
     install.write("memory/notes.md", "## A\nagent\n");

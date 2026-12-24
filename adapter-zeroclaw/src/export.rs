@@ -1233,6 +1233,20 @@ format = "openclaw"
             .contains(&brain_db::SCHEMA_SIDECAR.to_string()));
     }
 
+    /// The bare ZeroClaw install writes no `[memory]` section, and ZeroClaw
+    /// then uses SQLite. The export must hold each `brain.db` record.
+    #[test]
+    fn export_sqlite_workspace_without_memory_section() {
+        let (dir, root) = create_zeroclaw_home("schema_version = 4\n", &[]);
+        create_test_db(&root);
+
+        let output = dir.path().join("test.alf");
+        let report = export(&root, &output).unwrap();
+
+        assert_eq!(report.agent_name, "agent_a");
+        assert_eq!(report.memory_records, 2);
+    }
+
     #[test]
     fn export_markdown_workspace() {
         let config = r#"

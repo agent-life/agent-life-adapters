@@ -29,7 +29,9 @@ pub use alf_core::adapter::{
     ArchiveEnumeration, ExportReport, FileEntry, ImportOptions, ImportReport, WorkspaceEnumeration,
 };
 pub use alf_core::{Adapter, AgentBinding};
+use alf_core::{Edit, EditResult};
 
+mod apply;
 pub mod export;
 pub mod identity_parser;
 pub mod import;
@@ -107,6 +109,15 @@ impl Adapter for OpenClawAdapter {
     /// OpenClaw's dir-isolation makes them correct.
     fn discover_agents(&self, install: &Path) -> Result<Vec<AgentBinding>> {
         export::discover_agents(install)
+    }
+
+    fn apply_edits(
+        &self,
+        binding: &AgentBinding,
+        alf_agent_id: Uuid,
+        edits: &[Edit],
+    ) -> Result<Vec<EditResult>> {
+        Ok(apply::apply_edits(&binding.workspace, alf_agent_id, edits))
     }
 }
 

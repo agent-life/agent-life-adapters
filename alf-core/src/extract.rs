@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::archive::{safe_extract_path, ArchiveError};
@@ -104,7 +104,7 @@ fn is_ordinary_directory(metadata: &fs::Metadata) -> bool {
     metadata.is_dir() && !is_link_or_reparse(metadata)
 }
 
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }
@@ -166,6 +166,29 @@ fn write_atomically(
     bytes: &[u8],
     mode: ExtractWriteMode,
 ) -> Result<(), ArchiveError> {
+    let temporary = write_temporary(target, bytes, mode)?;
+
+    // Do not silently replace a pre-existing final symlink. On POSIX rename
+    // would replace the link itself rather than following it, but surfacing an
+    // unsafe-extraction error is the contract callers rely on.
+    let result = (|| -> Result<(), ArchiveError> {
+        reject_unsafe_final("private archive output", target)?;
+        replace_file(&temporary, target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Write `bytes` to a new sibling of `target`, and return its path. The caller
+/// renames it over `target` or removes it.
+pub(crate) fn write_temporary(
+    target: &Path,
+    bytes: &[u8],
+    mode: ExtractWriteMode,
+) -> Result<PathBuf, ArchiveError> {
     let parent = target.parent().ok_or_else(|| {
         ArchiveError::Invalid(format!(
             "unsafe extraction target: {} has no parent",
@@ -182,7 +205,7 @@ fn write_atomically(
             ))
         })?;
 
-    let temporary = loop {
+    loop {
         let candidate = parent.join(format!(
             ".{name}.alf-extract-tmp.{}.{}",
             std::process::id(),
@@ -193,36 +216,25 @@ fn write_atomically(
         add_private_mode(&mut options, mode);
         match options.open(&candidate) {
             Ok(mut file) => {
-                file.write_all(bytes)?;
-                file.sync_all()?;
-                break candidate;
+                if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(error.into());
+                }
+                return Ok(candidate);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
         }
-    };
-
-    // Do not silently replace a pre-existing final symlink. On POSIX rename
-    // would replace the link itself rather than following it, but surfacing an
-    // unsafe-extraction error is the contract callers rely on.
-    let result = (|| -> Result<(), ArchiveError> {
-        reject_unsafe_final("private archive output", target)?;
-        replace_file(&temporary, target)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
     }
-    result
 }
 
 #[cfg(not(windows))]
-fn replace_file(temporary: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(temporary: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(temporary, target)
 }
 
 #[cfg(windows)]
-fn replace_file(temporary: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(temporary: &Path, target: &Path) -> std::io::Result<()> {
     if target.exists() {
         // `rename` does not replace an existing file on Windows. The caller
         // has just rejected a final symlink/reparse point, so removing it here

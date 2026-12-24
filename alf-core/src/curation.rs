@@ -11,6 +11,9 @@ use uuid::Uuid;
 
 use crate::ids::sha256_hex;
 
+pub mod files;
+pub mod markdown;
+
 /// The layer that an edit changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]

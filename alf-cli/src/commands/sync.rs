@@ -758,10 +758,13 @@ pub(crate) fn sync_one(
     // include list is a runtime-agnostic workspace convention (alf_core), so
     // this applies to every runtime whose adapter packs the tracked files.
     // The RMW is serialized against alf_track/alf add (innermost lock, §6);
-    // the guard drops before export so nothing nests inside it.
-    let removed = {
+    // the guard drops before export so nothing nests inside it. ZeroClaw makes
+    // the workspace when the agent first runs: before that, there is no list.
+    let removed = if workspace.is_dir() {
         let _include_lock = crate::commands::add::lock_include_list(&workspace)?;
         alf_core::prune_and_log_missing(&workspace)?
+    } else {
+        Vec::new()
     };
     for rel in &removed {
         progress.emit(&format!(

@@ -115,8 +115,8 @@ jobs:
             target: x86_64-apple-darwin
             bin_name: alf-darwin-amd64
             use_cross: false
-          # macOS Apple Silicon
-          - os: macos-15
+          # macOS Apple Silicon (cross-compiled on Intel: GitHub often has no free ARM64 Mac)
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             bin_name: alf-darwin-arm64
             use_cross: false

@@ -304,7 +304,7 @@ fn parse_aieos_identity(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn load_aieos_json(workspace: &Path, config: &ZeroClawConfig) -> Result<Option<String>> {
+pub(crate) fn load_aieos_json(workspace: &Path, config: &ZeroClawConfig) -> Result<Option<String>> {
     // Try file path first
     if let Some(ref path_str) = config.aieos_path {
         let path = if Path::new(path_str).is_absolute() {
@@ -338,7 +338,7 @@ fn extract_aieos_name(workspace: &Path, config: &ZeroClawConfig) -> Option<Strin
         .map(|s| s.to_string())
 }
 
-fn read_optional(workspace: &Path, filename: &str) -> Option<String> {
+pub(crate) fn read_optional(workspace: &Path, filename: &str) -> Option<String> {
     let path = workspace.join(filename);
     let content = fs::read_to_string(&path).ok()?;
     if content.trim().is_empty() {

@@ -322,6 +322,19 @@ pub fn discovered_config_agents(raw_toml: &str) -> Vec<String> {
     }
 }
 
+/// The text value `[agents.<alias>.<section>] <key>` of a ZeroClaw
+/// `config.toml`, in lower case.
+pub(crate) fn agent_setting(
+    raw_toml: &str,
+    alias: &str,
+    section: &str,
+    key: &str,
+) -> Option<String> {
+    let config: toml::Value = raw_toml.parse().ok()?;
+    let value = config.get("agents")?.get(alias)?.get(section)?.get(key)?;
+    value.as_str().map(str::to_lowercase)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

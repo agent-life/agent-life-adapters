@@ -65,6 +65,7 @@ dependencies = [
 name = "adapter-zeroclaw"
 version = "1.1.0"
 dependencies = [
+ "adapter-generic",
  "alf-core",
  "anyhow",
  "chrono",

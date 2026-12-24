@@ -578,7 +578,7 @@ fn load_agent_vault(vault_path: Option<&Path>) -> Result<Option<alf_core::Creden
 
 /// Parse `config.toml` from the ZeroClaw home, falling back to defaults with
 /// heuristic backend detection when no config file exists.
-fn load_config(zc_home: &Path) -> Result<ZeroClawConfig> {
+pub(crate) fn load_config(zc_home: &Path) -> Result<ZeroClawConfig> {
     let config_path = zc_home.join("config.toml");
     Ok(
         config_parser::parse_config(&config_path)?.unwrap_or_else(|| {
@@ -661,12 +661,7 @@ fn read_memory_slice(
     // Resolve (alias, zeroclaw agent id).
     let (alias, zc_id): (Option<String>, Option<String>) = match target {
         SliceTarget::Bound { alias, id } => {
-            let id = id.clone().or_else(|| {
-                agents
-                    .iter()
-                    .find(|(_, a)| a == alias)
-                    .map(|(i, _)| i.clone())
-            });
+            let id = bound_agent_id(&agents, alias, id.as_deref());
             (Some(alias.clone()), id)
         }
         SliceTarget::Sole => match agents.as_slice() {
@@ -709,6 +704,21 @@ fn read_memory_slice(
             alias,
         },
         warnings,
+    })
+}
+
+/// The `agents.id` of a bound agent: its runtime id, else the id of its alias.
+/// `agents` are the `(id, alias)` rows of `brain.db`.
+pub(crate) fn bound_agent_id(
+    agents: &[(String, String)],
+    alias: &str,
+    runtime_id: Option<&str>,
+) -> Option<String> {
+    runtime_id.map(str::to_string).or_else(|| {
+        agents
+            .iter()
+            .find(|(_, a)| a == alias)
+            .map(|(id, _)| id.clone())
     })
 }
 

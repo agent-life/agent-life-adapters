@@ -8,6 +8,12 @@
   records with one record. The other entries and the file itself do not change. A file with no
   `§` on a line of its own still splits at its `## ` headings.
 
+### Fixed
+
+- **ZeroClaw memory with no `[memory]` section.** `alf` now exports the `brain.db` memory of a
+  ZeroClaw install whose `config.toml` has no `[memory]` section. ZeroClaw uses SQLite in that
+  case, and its bare install writes no such section. Before, the export held no memory records.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added

@@ -1,4 +1,4 @@
-## [Unreleased]
+## [1.3.0] - 2026-12-24
 
 ### Added
 
@@ -74,6 +74,12 @@
   after the first gets a sequence of its own.
 - `docs/cli-reference.md`, `docs/alf-mcp-server-user-manual.md` and `skills/agent-life/SKILL.md`
   describe `edits`, `private_memories_left_out` and what each runtime can take.
+
+### Version bumps
+
+- `alf-cli` 1.2.0 → 1.3.0. `alf-core` and the four adapter crates 1.1.0 → 1.2.0. The skill 2.0.1 → 2.1.0.
+- For Rust code that uses `alf-core`: `ExportReport` and `WorkspaceEnumeration` have the new public
+  field `private_memories_left_out`, so a struct literal without it does not compile.
 
 ## [1.2.0] - 2026-12-21
 

@@ -1,7 +1,7 @@
 ---
 name: agent-life
 description: Backup, sync, and restore agent memory and state to the cloud using the Agent Life Format (ALF). Use when asked to back up agent data, sync memory to the cloud, restore from cloud, or migrate agent state.
-version: 2.0.1
+version: 2.1.0
 metadata:
   openclaw:
     requires:
@@ -159,7 +159,7 @@ The `changes` object also reports `credentials`, `principals`, and `identity` wh
 
 ### Approved edits
 
-A person can edit your memory, your identity files or the user profile in the Agent Life web app. After the approval, the next `alf sync` writes the edit into the workspace, uploads the change and reports the result. **You do not have to do anything.** `alf` writes nothing when you changed the same text after the edit was made: a person then decides.
+A person can edit your memory, your identity files or the user profile in the Agent Life web app. This needs `alf` 1.3.0 or later. After the approval, the next `alf sync` writes the edit into the workspace, uploads the change and reports the result. **You do not have to do anything.** `alf` writes nothing when you changed the same text after the edit was made: a person then decides.
 
 You can see new text after a sync. When `edits.applied` is above 0, read these files again before you use or change them: `MEMORY.md`, the files in `memory/`, `SOUL.md`, `IDENTITY.md`, `AGENTS.md` and `USER.md`. `alf` does not change daily files (`memory/YYYY-MM-DD.md`). `edits.items` names each edit by its ID and gives the reason when it is not applied.
 

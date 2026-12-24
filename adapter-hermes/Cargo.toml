@@ -10,6 +10,8 @@ repository = "https://github.com/agent-life/agent-life-adapters"
 alf-core = { path = "../alf-core" }
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
+# The lock that Hermes takes around each write of a memory file.
+fs2 = "0.4"
 ignore = "0.4"
 # bundled = compile SQLite from source → guarantees FTS5 + trigram tokenizer,
 # and is used here for state.db WRITES (the import rebuild), not just reads.

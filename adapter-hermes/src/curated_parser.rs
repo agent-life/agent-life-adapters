@@ -1,7 +1,8 @@
 //! Parse Hermes curated memory (`memories/MEMORY.md`) into ALF records.
 //!
 //! Hermes's curated store is a tiny, capped, continuously-rewritten file whose
-//! entries are separated by `§` (U+00A7), multiline allowed. Each entry becomes
+//! entries are separated by `§` (U+00A7) on a line of its own, multiline allowed.
+//! A `§` inside a line is text of the entry. Each entry becomes
 //! one semantic `MemoryRecord` in the `curated` namespace. IDs are
 //! **content-derived UUIDv5** (D2): an unchanged entry re-exports with the same
 //! id, so `compute_delta` sees no churn, and an edit reads as delete+create.
@@ -10,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
 use anyhow::Result;
@@ -22,6 +24,10 @@ use alf_core::{
 
 const RUNTIME: &str = "hermes";
 const ORIGIN_FILE: &str = "memories/MEMORY.md";
+
+/// The separator of Hermes (`ENTRY_DELIMITER` in `tools/memory_tool.py` of Hermes
+/// v2026.6.19).
+pub(crate) const SEPARATOR: &str = "\n§\n";
 
 /// Collect curated-memory records from `memories/MEMORY.md` under the home.
 ///
@@ -36,53 +42,93 @@ pub fn collect_curated_memory(
         return Ok(Vec::new());
     }
     let content = fs::read_to_string(&path)?;
-    if content.trim().is_empty() {
-        return Ok(Vec::new());
-    }
     let mtime = file_mtime(&path);
 
     let entries = split_entries(&content);
-    let mut records = Vec::with_capacity(entries.len());
-    // Occurrence disambiguates byte-identical entries (WP4.1 §8.5): two
-    // identical curated lines would otherwise hash to one content-derived id
-    // and `compute_delta`'s map would silently drop one. Occurrence 0 keeps the
-    // historical id, so the common (distinct-entry) case never churns.
-    let mut occurrences: HashMap<&str, u32> = HashMap::new();
-    for (idx, entry) in entries.iter().enumerate() {
-        let occ = occurrences
-            .entry(entry.as_str())
-            .and_modify(|c| *c += 1)
-            .or_insert(0);
-        records.push(make_record(
-            entry,
-            idx,
-            *occ,
-            agent_id,
-            runtime_version,
-            mtime,
-        ));
-    }
-    Ok(records)
+    let ids = record_ids(&entries);
+    Ok(entries
+        .iter()
+        .zip(ids)
+        .enumerate()
+        .map(|(idx, (entry, id))| make_record(entry, idx, id, agent_id, runtime_version, mtime))
+        .collect())
 }
 
-/// Split curated content into entries.
+/// The record ID of each entry of one file.
 ///
-/// Primary delimiter is `§`. If the file has no `§`, fall back to H2 (`## `)
-/// sections; if it has neither, the whole file is one entry. Blank entries are
-/// dropped.
-fn split_entries(content: &str) -> Vec<String> {
-    if content.contains('§') {
-        return content
-            .split('§')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+/// Content-derived: stable across re-exports of an unchanged entry,
+/// reorder-proof. Occurrence disambiguates byte-identical entries: two identical
+/// curated lines would otherwise hash to one content-derived id and
+/// `compute_delta`'s map would silently drop one. Occurrence 0 keeps the
+/// historical id, so the common (distinct-entry) case never churns.
+pub(crate) fn record_ids(entries: &[String]) -> Vec<Uuid> {
+    let mut occurrences: HashMap<&str, u32> = HashMap::new();
+    entries
+        .iter()
+        .map(|entry| {
+            let occurrence = occurrences
+                .entry(entry.as_str())
+                .and_modify(|c| *c += 1)
+                .or_insert(0);
+            let id_name = if *occurrence == 0 {
+                format!("hermes-curated:{entry}")
+            } else {
+                format!("hermes-curated:{entry}:{occurrence}")
+            };
+            Uuid::new_v5(&alf_core::ids::ALF_ID_NAMESPACE, id_name.as_bytes())
+        })
+        .collect()
+}
+
+/// Split curated content into the text of each record.
+///
+/// With a separator in the file, the records are the entries of Hermes. Without
+/// one, fall back to H2 (`## `) sections; if it has none, the whole file is one
+/// entry. Blank entries are dropped.
+pub(crate) fn split_entries(content: &str) -> Vec<String> {
+    if split_at_separators(content).len() == 1 {
+        let h2 = split_h2(content);
+        if h2.len() > 1 {
+            return h2;
+        }
     }
-    let h2 = split_h2(content);
-    if h2.len() > 1 {
-        return h2;
+    hermes_entries(content)
+        .into_iter()
+        .map(|entry| content[entry].to_string())
+        .collect()
+}
+
+/// The entries that Hermes reads (`_read_file` in `tools/memory_tool.py`): the
+/// text between separators, without the white space around it.
+pub(crate) fn hermes_entries(text: &str) -> Vec<Range<usize>> {
+    split_at_separators(text)
+        .into_iter()
+        .map(|part| {
+            let entry = &text[part.clone()];
+            let start = part.start + entry.len() - entry.trim_start().len();
+            start..start + entry.trim().len()
+        })
+        .filter(|entry| !entry.is_empty())
+        .collect()
+}
+
+/// The parts of `text` between separators: one part when it has no separator.
+/// Hermes reads each line end as a line feed.
+fn split_at_separators(text: &str) -> Vec<Range<usize>> {
+    let is_line_end = |c: char| c == '\n' || c == '\r';
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (at, mark) in text.match_indices('§') {
+        let after = &text[at + mark.len()..];
+        // A line end belongs to one separator only.
+        if text[start..at].ends_with(is_line_end) && after.starts_with(is_line_end) {
+            parts.push(start..at);
+            let line_end = if after.starts_with("\r\n") { 2 } else { 1 };
+            start = at + mark.len() + line_end;
+        }
     }
-    vec![content.trim().to_string()]
+    parts.push(start..text.len());
+    parts
 }
 
 /// Split on `## ` H2 headings, keeping the heading with its body.
@@ -106,21 +152,11 @@ fn split_h2(content: &str) -> Vec<String> {
 fn make_record(
     entry: &str,
     entry_index: usize,
-    occurrence: u32,
+    id: Uuid,
     agent_id: Uuid,
     runtime_version: Option<&str>,
     mtime: DateTime<Utc>,
 ) -> MemoryRecord {
-    // Content-derived id (D2): stable across re-exports of an unchanged entry,
-    // reorder-proof. Occurrence disambiguates true duplicates (§8.5); the first
-    // occurrence keeps the historical id string so distinct entries never churn.
-    let id_name = if occurrence == 0 {
-        format!("hermes-curated:{entry}")
-    } else {
-        format!("hermes-curated:{entry}:{occurrence}")
-    };
-    let id = Uuid::new_v5(&alf_core::ids::ALF_ID_NAMESPACE, id_name.as_bytes());
-
     MemoryRecord {
         id,
         agent_id,
@@ -249,6 +285,24 @@ mod tests {
             recs[0].id, legacy,
             "occurrence 0 keeps the old id (no churn)"
         );
+    }
+
+    #[test]
+    fn section_sign_inside_a_line_is_text() {
+        for (text, expected) in [
+            ("see § 4\n§\r\ntwo § 5", vec!["see § 4", "two § 5"]),
+            // One separator is enough: no split at the headings.
+            ("## A\na\n\n## B\nb\n§\n", vec!["## A\na\n\n## B\nb"]),
+            // No separator: the headings, else the whole file.
+            (
+                "## A\nsee § 4\n## B\nb\n§",
+                vec!["## A\nsee § 4", "## B\nb\n§"],
+            ),
+            ("# A\n§ see `§`\n", vec!["# A\n§ see `§`"]),
+            (" \n§\n", vec![]),
+        ] {
+            assert_eq!(split_entries(text), expected, "{text:?}");
+        }
     }
 
     #[test]

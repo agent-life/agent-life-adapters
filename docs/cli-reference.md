@@ -1048,7 +1048,7 @@ Set `embedding_column` when the table holds an embedding of the content. An edit
 
 | `chunking` | New record | Rule for the `glob` |
 |---|---|---|
-| `by_heading` | A section at the end of the file. A text that does not start with `## ` gets the heading `## Note <date>`. | It names one file, as in `MEMORY.md`. alf makes the file when it does not exist. |
+| `by_heading` | A section at the end of the file. A text that does not start with `## ` gets the heading `## Note <date>`. A text that would split into several records becomes one record: all its headings go one level down, and a level-1 heading at its start becomes the heading of the record. With a level-1 heading at any other place, they go down two levels. | It names one file, as in `MEMORY.md`. alf makes the file when it does not exist. |
 | `per_file` | A new file. `curated-<edit ID>` takes the place of the `*`. | The file name has one `*`, as in `notes/*.md` or `notes/**/*.md`. The folder exists. |
 | `sqlite_rows` | A new row with the ID and the content. | It names one database, which exists. |
 

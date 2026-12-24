@@ -643,6 +643,29 @@ fn create_section() {
     ws.apply_one(create("## A\none"), "facts.md");
     assert_eq!(ws.text("facts.md"), "## A\none\n");
 
+    // A text that would split becomes one record: its headings go down.
+    let ws = Workspace::new(facts("facts.md"), &[]);
+    ws.apply_one(create("# T\n\n## A\n1\n\n## B\n2"), "facts.md");
+    assert_eq!(ws.text("facts.md"), "## T\n\n### A\n1\n\n### B\n2\n");
+    let two = "## A\n1\n```\n## code\n```\n\n## B\n2";
+    let lowered = "### A\n1\n```\n## code\n```\n\n### B\n2";
+    ws.apply_one(create(two), "facts.md");
+    let text = ws.text("facts.md");
+    assert!(text.contains("### B\n2\n\n## Note 20"), "{text}");
+    assert!(text.ends_with(&format!("\n{lowered}\n")), "{text}");
+    // The second run on a later day.
+    let stored = format!("## Note 2020-01-31\n{lowered}");
+    let ws = Workspace::new(facts("facts.md"), &[("facts.md", &stored)]);
+    let target_key = ws.export().with(&stored).id.to_string();
+    let written_hash = Some(content_hash(&stored));
+    assert_eq!(
+        ws.refuse(create(two)),
+        Outcome::AlreadyApplied {
+            target_key,
+            written_hash
+        }
+    );
+
     let ws = Workspace::new(facts("facts.md"), &[]);
     fs::write(ws.path.join("facts.md"), b"## A\n\xff\n").unwrap();
     ws.refuses(create("## A\none"), "UTF-8");

@@ -19,24 +19,82 @@ const MARKER: &str = "## ";
 /// The heading of a new record whose text has none. The date follows.
 const NOTE_HEADING: &str = "## Note ";
 
-/// The section for a new record with the text `content`: a text that does not
-/// start with a level-2 heading gets one.
-pub fn new_section(content: &str) -> String {
-    if content.starts_with(MARKER) {
-        content.to_string()
+/// The section for a new record with the text `content`. When `split` would read
+/// more than one record, the headings of the text go down, see
+/// [`lower_headings`]. A text that then does not start with a level-2 heading
+/// gets one.
+pub fn new_section<T>(content: &str, split: impl Fn(&str) -> Vec<T>) -> String {
+    with_heading(&lower_headings(content, split))
+}
+
+/// The index of the section that already holds the new record `content`: the text
+/// itself, or its [`new_section`] from today or from an earlier day.
+pub fn find_section<'s, T>(
+    sections: impl IntoIterator<Item = &'s str>,
+    content: &str,
+    split: impl Fn(&str) -> Vec<T>,
+) -> Option<usize> {
+    let wanted = content_hash(&as_stored(content));
+    let lowered = lower_headings(content, split);
+    let lowered_hash = content_hash(&lowered);
+    sections.into_iter().position(|section| {
+        let text = match lowered.starts_with(MARKER) {
+            true => Some(section),
+            false => note_body(section),
+        };
+        content_hash(section) == wanted || text.is_some_and(|t| content_hash(t) == lowered_hash)
+    })
+}
+
+fn with_heading(text: &str) -> String {
+    if text.starts_with(MARKER) {
+        text.to_string()
     } else {
-        format!("{NOTE_HEADING}{}\n{content}", Utc::now().date_naive())
+        format!("{NOTE_HEADING}{}\n{text}", Utc::now().date_naive())
     }
 }
 
-/// The index of the section that already holds the new record `content`. It can
-/// have the heading that [`new_section`] added on an earlier day.
-pub fn find_section(sections: &[MarkdownSection], content: &str) -> Option<usize> {
-    let wanted = content_hash(&as_stored(content));
-    sections.iter().position(|s| {
-        content_hash(&s.content) == wanted
-            || note_body(&s.content).is_some_and(|body| content_hash(body) == wanted)
-    })
+/// The stored form of `content`, with all headings one level down when `split`
+/// would read more than one record. A level-1 heading at the start then becomes
+/// the heading of the record. With a level-1 heading at any other place, all
+/// headings go down two levels.
+fn lower_headings<T>(content: &str, split: impl Fn(&str) -> Vec<T>) -> String {
+    let mut text = as_stored(content);
+    for _ in 0..2 {
+        // A splitter can drop a heading with no text, so each line gets text below it.
+        let probe = with_heading(&text).replace('\n', "\nx\n") + "\nx";
+        if split(&probe).len() <= 1 {
+            break;
+        }
+        text = text
+            .split('\n')
+            .scan(false, |in_fence, line| {
+                // The fence rule of `split_markdown_sections`.
+                *in_fence ^= line.starts_with("```");
+                Some(match *in_fence {
+                    true => line.to_string(),
+                    false => lower_heading(line),
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    text
+}
+
+/// `line` with one more `#` when it is a heading of level 1 to 5. Markdown has no
+/// level below 6.
+fn lower_heading(line: &str) -> String {
+    let marks = line.trim_start_matches(' ');
+    let indent = line.len() - marks.len();
+    let after = marks.trim_start_matches('#');
+    let level = marks.len() - after.len();
+    let is_heading = indent < 4 && (after.is_empty() || after.starts_with([' ', '\t']));
+    if is_heading && (1..6).contains(&level) {
+        format!("{}#{marks}", &line[..indent])
+    } else {
+        line.to_string()
+    }
 }
 
 /// The text below a heading that [`new_section`] added.
@@ -307,6 +365,122 @@ mod tests {
         );
         assert!(add_section("## A\n```\nopen\n", "## N\nx", split).is_err());
         assert!(add_section("", "no heading", split).is_err());
+    }
+
+    /// The new section of `content`, with `<date>` for the date of today.
+    fn section(content: &str) -> String {
+        let section = new_section(content, split);
+        // Each new section is one record, and the second run finds it.
+        let text = add_section("## Old\ntext\n", &section, split).unwrap();
+        let records = split(&text);
+        assert_eq!(records.len(), 2, "{content:?}");
+        let texts = || records.iter().map(|r| r.content.as_str());
+        assert_eq!(find_section(texts(), content, split), Some(1));
+        section.replace(&Utc::now().date_naive().to_string(), "<date>")
+    }
+
+    #[test]
+    fn new_section_keeps_a_text_that_is_one_record() {
+        for text in [
+            "## A\none\n\n### B\ntwo",
+            "## A\n```\n## code\n```\n# B\ntwo",
+        ] {
+            assert_eq!(section(text), text);
+        }
+        for text in ["one", "# A\none\n\n### B\ntwo", "### A\none"] {
+            assert_eq!(section(text), format!("## Note <date>\n{text}"));
+        }
+        // Not a record: `add_section` refuses it.
+        assert_eq!(new_section("## A\n", split), "## A\n");
+    }
+
+    #[test]
+    fn new_section_lowers_the_headings_of_a_text_that_splits() {
+        for (text, expected) in [
+            (
+                "## A\none\n\n### B\ntwo\n\n## C ##\nthree",
+                "## Note <date>\n### A\none\n\n#### B\ntwo\n\n### C ##\nthree",
+            ),
+            ("intro\n\n## A\none", "## Note <date>\nintro\n\n### A\none"),
+            // The level-1 heading at the start becomes the heading of the record.
+            (
+                "# T\n\nintro\n\n## A\none\n\n## B\ntwo",
+                "## T\n\nintro\n\n### A\none\n\n### B\ntwo",
+            ),
+            // Two level-1 headings, or one that is not at the start.
+            (
+                "# T\n## A\none\n# U\n## B\ntwo",
+                "## Note <date>\n### T\n#### A\none\n### U\n#### B\ntwo",
+            ),
+            (
+                "## A\none\n## B\ntwo\n# C\nthree",
+                "## Note <date>\n#### A\none\n#### B\ntwo\n### C\nthree",
+            ),
+            // Headings with no text below them.
+            ("## A\n\n## B\ntwo", "## Note <date>\n### A\n\n### B\ntwo"),
+            ("## A\n## B", "## Note <date>\n### A\n### B"),
+            // Level 6 stays.
+            (
+                "## A\n##### E\n###### F\n####### G\n## B\n",
+                "## Note <date>\n### A\n###### E\n###### F\n####### G\n### B\n",
+            ),
+            // Headings that the splitter does not know, and lines that are no headings.
+            (
+                "## A\n  ## B\n##\tC\n##\n    ## D\n#tag\n> ## E\n## F",
+                "## Note <date>\n### A\n  ### B\n###\tC\n###\n    ## D\n#tag\n> ## E\n### F",
+            ),
+            // An underlined heading stays as it is.
+            (
+                "T\n===\n## A\none\n\nU\n---\n## B",
+                "## Note <date>\nT\n===\n### A\none\n\nU\n---\n### B",
+            ),
+            (
+                "## A\r\none\r\n\r\n## B\r\ntwo\r\n",
+                "## Note <date>\n### A\none\n\n### B\ntwo\n",
+            ),
+        ] {
+            assert_eq!(section(text), expected);
+        }
+    }
+
+    #[test]
+    fn new_section_does_not_change_a_code_fence() {
+        assert_eq!(
+            section("## A\n```sh\n# one\n## two\n```\n## B\n```\n## three\n```"),
+            "## Note <date>\n### A\n```sh\n# one\n## two\n```\n### B\n```\n## three\n```"
+        );
+        // An open fence.
+        let open = new_section("## A\none\n## B\n```\n## two", split);
+        assert!(add_section("", &open, split).is_err());
+        // A splitter with no fence rule still splits at the line in the fence. The
+        // code stays, so `add_section` refuses the text.
+        let plain = |text: &str| split_markdown_sections(text, 2, false);
+        let code = new_section("## A\n```\n## code\n```\n## B\ntwo", plain);
+        assert!(code.contains("\n```\n## code\n```\n"), "{code}");
+        assert!(add_section("", &code, plain).is_err());
+    }
+
+    #[test]
+    fn find_section_knows_only_the_stored_form() {
+        let find = |stored: &str, content| find_section([stored], content, split);
+        let two = "## A\none\n\n## B\ntwo";
+        let lowered = "### A\none\n\n### B\ntwo";
+        let note = format!("## Note 2020-01-31\n{lowered}");
+        assert_eq!(find(&note, two), Some(0));
+        assert_eq!(find("## T\n### A\none", "# T\r\n## A\r\none\r\n"), Some(0));
+        for (stored, content) in [
+            // Another text, another order, and other headings.
+            (note.as_str(), "## A\none\n\n## B\nthree"),
+            (note.as_str(), "## B\ntwo\n\n## A\none"),
+            (note.as_str(), "## A\none\n\n### B\ntwo"),
+            // A record with these headings that is not a new section of the text.
+            (lowered, two),
+            (&format!("## Notes\n{lowered}"), two),
+            ("## Note 2020-01-31\n## T\n### A\none", "# T\n## A\none"),
+            ("## Note 2020-01-31\none", "## Note 2020-02-01\none"),
+        ] {
+            assert_eq!(find(stored, content), None, "{stored:?} {content:?}");
+        }
     }
 
     #[test]

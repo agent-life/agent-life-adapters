@@ -239,24 +239,24 @@ impl<'a> Store<'a> {
             .chunking;
         let current = found.map(|f| self.files[f].text.as_str());
 
-        let records = split_file(chunking, current.unwrap_or_default());
-        if let Some(index) = markdown::find_section(&records, content) {
+        let split = |text: &str| split_file(chunking, text);
+        let records = split(current.unwrap_or_default());
+        let texts = records.iter().map(|r| r.content.as_str());
+        if let Some(index) = markdown::find_section(texts, content, split) {
             return Ok(Outcome::AlreadyApplied {
                 target_key: record_ids(self.agent_id, CREATE_TARGET, &records)[index].to_string(),
                 written_hash: Some(content_hash(&records[index].content)),
             });
         }
 
-        let section = markdown::new_section(content);
-        let text = markdown::add_section(current.unwrap_or_default(), &section, |t| {
-            split_file(chunking, t)
-        })?;
+        let section = markdown::new_section(content, split);
+        let text = markdown::add_section(current.unwrap_or_default(), &section, split)?;
         if !replace_if_unchanged(self.workspace, CREATE_TARGET, current, &text)? {
             return Ok(changed_by_agent(CREATE_TARGET));
         }
 
         // `add_section` checked that the new section is the last record.
-        let records = split_file(chunking, &text);
+        let records = split(&text);
         let key = record_ids(self.agent_id, CREATE_TARGET, &records)[records.len() - 1].to_string();
         let written_hash = content_hash(&records[records.len() - 1].content);
         match found {

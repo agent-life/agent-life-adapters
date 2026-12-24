@@ -13,7 +13,6 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use chrono::{NaiveDate, Utc};
 use uuid::Uuid;
 
 use alf_core::chunk::{dispatch, ChunkingStrategy, MarkdownSection};
@@ -241,22 +240,14 @@ impl<'a> Store<'a> {
         let current = found.map(|f| self.files[f].text.as_str());
 
         let records = split_file(chunking, current.unwrap_or_default());
-        let wanted = content_hash(&markdown::as_stored(content));
-        if let Some(index) = records.iter().position(|r| {
-            content_hash(&r.content) == wanted
-                || note_body(&r.content).is_some_and(|body| content_hash(body) == wanted)
-        }) {
+        if let Some(index) = markdown::find_section(&records, content) {
             return Ok(Outcome::AlreadyApplied {
                 target_key: record_ids(self.agent_id, CREATE_TARGET, &records)[index].to_string(),
                 written_hash: Some(content_hash(&records[index].content)),
             });
         }
 
-        let section = if content.starts_with("## ") {
-            content.to_string()
-        } else {
-            format!("{NOTE_HEADING}{}\n{content}", Utc::now().date_naive())
-        };
+        let section = markdown::new_section(content);
         let text = markdown::add_section(current.unwrap_or_default(), &section, |t| {
             split_file(chunking, t)
         })?;
@@ -288,18 +279,6 @@ impl<'a> Store<'a> {
             wrote: vec![self.workspace.join(CREATE_TARGET)],
         })
     }
-}
-
-/// The heading of a new record whose text has none. The date follows.
-const NOTE_HEADING: &str = "## Note ";
-
-/// The text below a heading that [`Store::create`] added. A retry on a later day
-/// finds its record with it.
-fn note_body(section: &str) -> Option<&str> {
-    let (heading, body) = section.split_once('\n')?;
-    let date = heading.strip_prefix(NOTE_HEADING)?;
-    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    Some(body)
 }
 
 fn new_content(edit: &Edit) -> Result<&str> {

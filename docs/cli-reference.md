@@ -976,7 +976,8 @@ The `generic` runtime has no built-in knowledge of a framework's layout: a `.alf
       "timestamp": "filename_date",                  // filename_date | frontmatter:<key> | file_mtime
       "tags": ["hashtags"] },                         // "hashtags" | "static:<tag>" | "frontmatter:<key>"
     { "id": "knowledge","glob": "knowledge/**/*.md", "memory_type": "semantic",
-      "namespace": "curated",    "chunking": "per_file", "timestamp": "file_mtime" },
+      "namespace": "curated",    "chunking": "per_file", "timestamp": "file_mtime",
+      "create_target": true },                        // optional: this source takes new records
     { "id": "howto",    "glob": "procedures/*.md",   "memory_type": "procedural",
       "namespace": "procedural", "chunking": "per_file", "timestamp": "file_mtime" },
     { "id": "brain",    "glob": "data/brain.db",     "memory_type": "semantic",
@@ -984,7 +985,8 @@ The `generic` runtime has no built-in knowledge of a framework's layout: a `.alf
       "sqlite": { "table": "memories",              // required for sqlite_rows
                   "id_column": "id",                 // stable primary key -> record id
                   "content_column": "content",       // the memory text
-                  "timestamp_column": "updated_at" } }  // optional; else the .db mtime
+                  "timestamp_column": "updated_at",     // optional; else the .db mtime
+                  "embedding_column": "embedding" } }   // optional; an edit sets it to NULL
   ],
   "watch": { "default_interval": "15m",
              "per_source": { "journal": "5m" },
@@ -1002,7 +1004,8 @@ The map is the dashboard-parity enforcement point. An invalid map is rejected at
 | `namespace` | `daily` / `curated` / `procedural` get chip filtering + grouping; anything else still exports but loses them — a **warning**, not an error. |
 | `watch` intervals | Clamped: deltas to `[1 min, 24 h]`, `tracked_files_interval` to `[15 min, 24 h]`. Values above the floors are entirely yours. |
 | `sqlite` block | Required when `chunking` is `sqlite_rows` (missing ⇒ **error**: "requires a `sqlite` block with table, id_column, and content_column"). Present on any other chunking ⇒ ignored, with a **warning**. |
-| `sqlite` identifiers | `table`, `id_column`, `content_column`, and `timestamp_column` must be plain SQL identifiers (`[A-Za-z_][A-Za-z0-9_]*`) — they are interpolated into the SELECT, so anything else is a fail-closed **error**. |
+| `sqlite` identifiers | `table`, `id_column`, `content_column`, `timestamp_column`, and `embedding_column` must be plain SQL identifiers (`[A-Za-z_][A-Za-z0-9_]*`) — they are interpolated into the SELECT, so anything else is a fail-closed **error**. |
+| `create_target` | `true` or `false` (default). A target that cannot take new records is a **warning**: the sync works, and only new records fail. See [Edits and new records](#edits-and-new-records). |
 | unknown fields | Preserved verbatim (forward-compatible). |
 
 Globs use single-segment `*` (never crosses `/`) and whole-component `**` (`knowledge/**/*.md`); a mid-segment `**` (`dir/**.md`) is rejected, because glob semantics are an id-stability contract.
@@ -1013,6 +1016,43 @@ Globs use single-segment `*` (never crosses `/`) and whole-component `**` (`know
 - **`tags`** — a list of directives: `hashtags` extracts `#word` tokens from the content; `static:<tag>` adds that literal tag to every record from the source; `frontmatter:<key>` reads tags from a YAML front-matter key. A bare literal string (e.g. `"kb"`) is rejected — write `static:kb`. The namespace is always added as a tag.
 - **`chunking`** — `per_file` (the whole file is one record; `heading: null`, `line_start: 1`), `by_heading` (split on ATX level-2 `## ` headings, fence-aware), or `sqlite_rows` (see below). For the two text modes ids are content-addressed (UUIDv5 over `GENERIC_NS`), so an in-place body edit reconciles to the **same record id** (1 Update) while a heading rewrite is a delete+create. *Caveat for `per_file` on non-markdown files* (e.g. a `notes/*.txt` glob): the heading-based rescue pass cannot pair a rewritten record, so an in-place edit is a delete+create rather than 1 Update — prefer `by_heading`, or start the file with a `## ` line, if edit history matters.
 - **`sqlite_rows`** — one record per row of `sqlite.table`, read read-only (a 5 s busy timeout waits out a short-lived writer; an absent table simply yields no records, so a lazy store never fails the export). The record id is a UUIDv5 over the matched **db file path + source id + table + the row's `id_column` value** — *not* the content — so an in-place row `UPDATE` keeps the id and reconciles to exactly **1 Update**; rows with equal primary keys in different files matched by the same glob stay distinct. Because the path is part of the identity, **moving or renaming a `.db` re-mints its rows' ids** (the same trade-off text sources make for renames). `timestamp_column` accepts RFC3339, SQLite's `YYYY-MM-DD HH:MM:SS`, or integer epoch seconds; unparseable values fall back to the file mtime with a counted warning. A NULL or duplicate `id_column` value is a hard export failure (silent row loss is worse than a loud stop). The `.db` and any `-wal`/`-shm` sidecars always travel verbatim under `raw/generic/` — a glob that also matches the sidecars is fine, they are preserved rather than parsed — so a same-runtime restore rewrites the database, not the rows.
+
+### Edits and new records
+
+alf can apply approved edits to a live generic workspace (`apply_edits`, Section 6.5 of the ALF specification). The map says where each record is:
+
+| Record or block | What an edit changes |
+|---|---|
+| `by_heading` record | Its section. The new text starts with `## ` and has one such heading. |
+| `per_file` record | The whole file. A delete removes the file. |
+| `sqlite_rows` record | `content_column` of its row, in one transaction. A delete removes the row. |
+| Record of an `episodic` source | Nothing: the edit fails. |
+| Identity block `identity_profile` | The `identity_file`. |
+
+All other bytes and rows stay the same. An edit fails, with a reason, when that is not possible, or when the file or the database is read-only or a symbolic link. alf waits up to 5 s for a locked database, then tries the edit again at the next sync.
+
+The triggers and the foreign keys of a table run as usual, but alf keeps the edit only when they change nothing else than this:
+
+| What a trigger or a foreign key changes | Edit |
+|---|---|
+| The row of the edit, for example its `updated_at` | Works |
+| A full-text index (FTS4 or FTS5) or another virtual table | Works |
+| Another row of the same table | Fails |
+| Another ordinary table, for example a log table, or rows that `ON DELETE CASCADE` removes | Fails |
+
+To prove this, alf reads the table, and each ordinary table that a trigger or a foreign key can write, before and after the write. This takes longer when such a table is large.
+
+Set `embedding_column` when the table holds an embedding of the content. An edit sets it to NULL, because the embedding belongs to the old text. alf does not update an index that your agent keeps without a trigger, so your agent must bring it up to date.
+
+**New records** go to the one source with `"create_target": true`. With no such source, a new record fails. The source must not be `episodic`. Its `chunking` says what alf adds:
+
+| `chunking` | New record | Rule for the `glob` |
+|---|---|---|
+| `by_heading` | A section at the end of the file. A text that does not start with `## ` gets the heading `## Note <date>`. | It names one file, as in `MEMORY.md`. alf makes the file when it does not exist. |
+| `per_file` | A new file. `curated-<edit ID>` takes the place of the `*`. | The file name has one `*`, as in `notes/*.md` or `notes/**/*.md`. The folder exists. |
+| `sqlite_rows` | A new row with the ID and the content. | It names one database, which exists. |
+
+For a new row, `id_column` must be the primary key of the table, alone. SQLite makes the value of an `INTEGER` key. A `TEXT` key gets the ID of the edit. Each other column gets its default, so the insert fails when a column is `NOT NULL` with no default.
 
 ### Worked example
 

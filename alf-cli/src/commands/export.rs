@@ -20,6 +20,7 @@ struct ExportResult {
     memory_records: u64,
     file_size: u64,
     excluded_by_alfignore: u32,
+    private_memories_left_out: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
@@ -36,6 +37,9 @@ pub(crate) struct ExportDryRunResult {
     #[schemars(with = "Vec<crate::schema::FileEntrySchema>")]
     files: Vec<FileEntry>,
     excluded_by_alfignore: u32,
+    /// How many private memories stay on the host: ZeroClaw memories that belong
+    /// to one person.
+    private_memories_left_out: u64,
     total_size: u64,
     // Skipped when empty but declared on a non-Option, so `#[serde(default)]` is
     // required or schemars over-requires it in the outputSchema (M2a §2).
@@ -163,6 +167,12 @@ pub fn run(
                 report.excluded_by_alfignore
             );
         }
+        if report.private_memories_left_out > 0 {
+            println!(
+                "  Private memories left out: {} (they stay on this host)",
+                report.private_memories_left_out
+            );
+        }
 
         let size = format_size(report.output_size_bytes);
         println!("  File size:   {size}");
@@ -180,6 +190,7 @@ pub fn run(
             memory_records: report.memory_records,
             file_size: report.output_size_bytes,
             excluded_by_alfignore: report.excluded_by_alfignore,
+            private_memories_left_out: report.private_memories_left_out,
             warnings: report.warnings.clone(),
         });
     }
@@ -246,6 +257,7 @@ fn build_dry_run_result(adapter: &dyn Adapter, workspace: &Path) -> Result<Expor
         memory_records: preview.memory_records,
         files: preview.files,
         excluded_by_alfignore: preview.excluded_by_alfignore,
+        private_memories_left_out: preview.private_memories_left_out,
         total_size: preview.total_size,
         warnings: preview.warnings,
     })
@@ -311,6 +323,12 @@ fn run_dry_run(adapter: &dyn Adapter, workspace: &Path, human: bool) -> Result<(
             println!(
                 "  Excluded:  {} file(s) by .alfignore",
                 result.excluded_by_alfignore
+            );
+        }
+        if result.private_memories_left_out > 0 {
+            println!(
+                "  Private memories left out: {} (they stay on this host)",
+                result.private_memories_left_out
             );
         }
         println!("  Total:     {}", format_size(result.total_size));

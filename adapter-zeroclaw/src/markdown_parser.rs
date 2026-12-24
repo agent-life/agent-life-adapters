@@ -19,6 +19,8 @@ use alf_core::{
     ExtractionMethod, MemoryRecord, MemoryStatus, MemoryType, SourceProvenance, TemporalMetadata,
 };
 
+use crate::agent_files::MEMORY_FILE;
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -305,6 +307,16 @@ pub fn collect_markdown_memory(
     all_records.sort_by_key(|r| r.temporal.created_at);
 
     Ok(all_records)
+}
+
+/// The records of the `MEMORY.md` in the own folder of the agent. They name the
+/// file without the folder, so their IDs do not depend on the alias.
+pub(crate) fn agent_memory_records(
+    file: &Path,
+    agent_id: Uuid,
+    runtime_version: Option<&str>,
+) -> Result<Vec<MemoryRecord>> {
+    parse_memory_file(file, MEMORY_FILE, agent_id, runtime_version)
 }
 
 /// The `.md` files of `{workspace}/memory/`: the relative path and the path.

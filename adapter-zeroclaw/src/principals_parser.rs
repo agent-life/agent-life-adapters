@@ -19,16 +19,15 @@ use alf_core::{
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Build a `PrincipalsDocument` from `USER.md` in the workspace.
+/// Build a `PrincipalsDocument` from the `USER.md` of the agent.
 ///
 /// Returns `None` if `USER.md` is missing or empty.
-pub fn parse_principals(workspace: &Path, agent_id: Uuid) -> Result<Option<PrincipalsDocument>> {
-    let user_path = workspace.join("USER.md");
+pub fn parse_principals(user_path: &Path, agent_id: Uuid) -> Result<Option<PrincipalsDocument>> {
     if !user_path.is_file() {
         return Ok(None);
     }
 
-    let content = fs::read_to_string(&user_path)?;
+    let content = fs::read_to_string(user_path)?;
     if content.trim().is_empty() {
         return Ok(None);
     }
@@ -53,7 +52,7 @@ pub fn parse_principals(workspace: &Path, agent_id: Uuid) -> Result<Option<Princ
             agent_id,
             principal_id,
             version: 1,
-            updated_at: alf_core::ids::newest_mtime([&user_path]),
+            updated_at: alf_core::ids::newest_mtime([user_path]),
             structured: Some(StructuredProfile {
                 name: Some(name),
                 principal_type: None,
@@ -182,7 +181,9 @@ mod tests {
         )
         .unwrap();
 
-        let doc = parse_principals(ws, Uuid::new_v4()).unwrap().unwrap();
+        let doc = parse_principals(&ws.join("USER.md"), Uuid::new_v4())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             doc.principals[0]
                 .profile
@@ -205,7 +206,9 @@ mod tests {
         )
         .unwrap();
 
-        let doc = parse_principals(ws, Uuid::new_v4()).unwrap().unwrap();
+        let doc = parse_principals(&ws.join("USER.md"), Uuid::new_v4())
+            .unwrap()
+            .unwrap();
         assert_eq!(doc.principals.len(), 1);
         let p = &doc.principals[0];
         assert_eq!(p.principal_type, PrincipalType::Human);
@@ -222,7 +225,7 @@ mod tests {
     #[test]
     fn no_user_file() {
         let tmp = tempfile::tempdir().unwrap();
-        let result = parse_principals(tmp.path(), Uuid::new_v4()).unwrap();
+        let result = parse_principals(&tmp.path().join("USER.md"), Uuid::new_v4()).unwrap();
         assert!(result.is_none());
     }
 
@@ -230,7 +233,7 @@ mod tests {
     fn empty_user_file() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("USER.md"), "  \n  ").unwrap();
-        let result = parse_principals(tmp.path(), Uuid::new_v4()).unwrap();
+        let result = parse_principals(&tmp.path().join("USER.md"), Uuid::new_v4()).unwrap();
         assert!(result.is_none());
     }
 }

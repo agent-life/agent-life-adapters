@@ -12,6 +12,7 @@
 //! restore is **slice-scoped** — it never nukes the shared DB (capture plan D6).
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -137,6 +138,9 @@ pub struct RestoreOutcome {
     pub remapped_from: Option<String>,
     /// True when `brain.db` was created from the captured DDL (was lazily absent).
     pub bootstrapped: bool,
+    /// Archive rows not written, because a private row of the host has the same
+    /// id or key.
+    pub kept_private: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -170,6 +174,63 @@ pub fn open_readonly_copy(db_path: &Path) -> Result<ReadCopy> {
     let conn = Connection::open(&copy)
         .with_context(|| format!("opening brain.db copy: {}", copy.display()))?;
     Ok(ReadCopy { _dir: dir, conn })
+}
+
+// ---------------------------------------------------------------------------
+// Private rows
+// ---------------------------------------------------------------------------
+
+/// The SQL condition for a shared row of `memories`. ZeroClaw 0.9.1 keeps the
+/// private memory of one person in rows with a `principal_id`; an older
+/// database has no such column, and all its rows are shared.
+pub(crate) fn shared_condition(conn: &Connection) -> Result<&'static str> {
+    let has_private_rows = conn
+        .prepare("SELECT 1 FROM pragma_table_info('memories') WHERE name = 'principal_id'")?
+        .exists([])?;
+    Ok(match has_private_rows {
+        true => "principal_id IS NULL",
+        false => "1",
+    })
+}
+
+/// Whether a raw copy of `file` can hold the text of a private row. This is so
+/// for a database whose schema has private rows, also when it has none now: a
+/// deleted text can stay in the file. It is also so for the sidecar files of
+/// this database, and for the other databases that ZeroClaw keeps next to its
+/// `brain.db` (audit log, cache). A database that alf cannot read counts too.
+pub(crate) fn may_hold_private_rows(file: &Path) -> bool {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let database = SIDECARS
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .map(|main| file.with_file_name(main))
+        .filter(|main| main.is_file())
+        .unwrap_or_else(|| file.to_path_buf());
+    let has_private_rows = |database: &Path| {
+        let copy = open_readonly_copy(database);
+        copy.and_then(|copy| shared_condition(&copy.conn))
+            .map_or(true, |condition| condition != "1")
+    };
+    let brain_db = file.with_file_name("brain.db");
+    is_database(&database)
+        && (has_private_rows(&database) || (is_database(&brain_db) && has_private_rows(&brain_db)))
+}
+
+/// The files that SQLite keeps next to a database.
+pub(crate) const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// Whether the file is a SQLite database or a WAL file. SQLite writes the first
+/// page of a new database into the WAL file, so the database can be empty.
+fn is_database(file: &Path) -> bool {
+    let starts_with = |file: &Path, magic: &[u8]| {
+        let mut start = vec![0; magic.len()];
+        fs::File::open(file)
+            .and_then(|mut file| file.read_exact(&mut start))
+            .is_ok_and(|()| start == magic)
+    };
+    starts_with(file, b"SQLite format 3\0")
+        || starts_with(file, &[0x37, 0x7f, 0x06])
+        || starts_with(&with_suffix(file, "-wal"), &[0x37, 0x7f, 0x06])
 }
 
 // ---------------------------------------------------------------------------
@@ -283,6 +344,7 @@ fn order_ddl(ddl: &[String]) -> Vec<String> {
 ///   carrying the archived id for provenance.
 /// - `Total`: single transaction — delete the agent's slice, insert the archive
 ///   rows. `Merge`: per-agent upsert on `(agent_id, key)`.
+/// - The private rows of the host stay as they are, in both modes.
 ///
 /// FTS is maintained by the `memories_ai/ad/au` triggers — `memories_fts` is
 /// never written directly.
@@ -306,16 +368,14 @@ pub fn restore_agent_slice(
 
     let (resolved_agent_id, remapped_from) = resolve_target_agent(&conn, archived, now)?;
 
-    let written = match mode {
-        RestoreMode::Total => restore_total(&mut conn, &resolved_agent_id, rows)?,
-        RestoreMode::Merge => restore_merge(&mut conn, &resolved_agent_id, rows)?,
-    };
+    let written = restore_rows(&mut conn, &resolved_agent_id, rows, mode)?;
 
     Ok(RestoreOutcome {
         rows_written: written,
         resolved_agent_id,
         remapped_from,
         bootstrapped,
+        kept_private: rows.len() - written,
     })
 }
 
@@ -411,27 +471,40 @@ fn resolve_target_agent(
     Ok((fresh, None))
 }
 
-fn restore_total(conn: &mut Connection, agent_id: &str, rows: &[NativeRow]) -> Result<usize> {
-    let tx = conn.transaction().context("begin total-restore tx")?;
-    tx.execute("DELETE FROM memories WHERE agent_id = ?1", [agent_id])
+fn restore_rows(
+    conn: &mut Connection,
+    agent_id: &str,
+    rows: &[NativeRow],
+    mode: RestoreMode,
+) -> Result<usize> {
+    let tx = conn.transaction().context("begin restore tx")?;
+    let shared = shared_condition(&tx)?;
+    if mode == RestoreMode::Total {
+        tx.execute(
+            &format!("DELETE FROM memories WHERE agent_id = ?1 AND {shared}"),
+            [agent_id],
+        )
         .context("clearing agent slice")?;
+    }
     let mut n = 0usize;
     for row in rows {
-        insert_row(&tx, agent_id, row)?;
+        // An archive of an older alf can hold a private row as a shared one.
+        let is_private = tx
+            .prepare_cached(&format!(
+                "SELECT 1 FROM memories \
+                 WHERE NOT ({shared}) AND (id = ?1 OR (agent_id = ?2 AND key = ?3))"
+            ))?
+            .exists([row.id.as_str(), agent_id, row.key.as_str()])?;
+        if is_private {
+            continue;
+        }
+        match mode {
+            RestoreMode::Total => insert_row(&tx, agent_id, row)?,
+            RestoreMode::Merge => upsert_row(&tx, agent_id, row)?,
+        }
         n += 1;
     }
-    tx.commit().context("commit total-restore tx")?;
-    Ok(n)
-}
-
-fn restore_merge(conn: &mut Connection, agent_id: &str, rows: &[NativeRow]) -> Result<usize> {
-    let tx = conn.transaction().context("begin merge-restore tx")?;
-    let mut n = 0usize;
-    for row in rows {
-        upsert_row(&tx, agent_id, row)?;
-        n += 1;
-    }
-    tx.commit().context("commit merge-restore tx")?;
+    tx.commit().context("commit restore tx")?;
     Ok(n)
 }
 

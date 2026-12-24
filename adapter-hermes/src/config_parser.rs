@@ -113,6 +113,24 @@ fn personality_prompt(v: &Value) -> Option<String> {
     None
 }
 
+/// The size limits of `MEMORY.md` and `USER.md`, in characters: the keys
+/// `memory.memory_char_limit` and `memory.user_char_limit`. Without a usable
+/// value, the defaults of Hermes (`DEFAULT_CONFIG` in `hermes_cli/config.py` of
+/// Hermes v2026.6.19).
+pub(crate) fn char_limits(config: &HermesConfig) -> (u64, u64) {
+    let root: Value = serde_yaml::from_str(&config.raw_yaml).unwrap_or_default();
+    let limit = |key: &str, default: u64| {
+        root.get("memory")
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(default)
+    };
+    (
+        limit("memory_char_limit", 2200),
+        limit("user_char_limit", 1375),
+    )
+}
+
 /// Redact secret-looking values from a YAML config for `raw/hermes/` storage.
 ///
 /// Hermes keeps real secrets in `~/.hermes/.env` (never archived), but a
@@ -202,6 +220,26 @@ display:
         let cfg = parse_config(&p).unwrap().unwrap();
         assert!(!cfg.raw_yaml.is_empty());
         assert!(cfg.personalities.is_empty());
+    }
+
+    #[test]
+    fn char_limits_with_the_defaults_of_hermes() {
+        for (yaml, expected) in [
+            ("", (2200, 1375)),
+            ("memory:\n  user_char_limit: 50\n", (2200, 50)),
+            (
+                "memory: {memory_char_limit: 9, user_char_limit: x}\n",
+                (9, 1375),
+            ),
+            ("memory_char_limit: 9\n", (2200, 1375)),
+            ("not: : valid: [", (2200, 1375)),
+        ] {
+            let config = HermesConfig {
+                raw_yaml: yaml.to_string(),
+                ..Default::default()
+            };
+            assert_eq!(char_limits(&config), expected, "{yaml}");
+        }
     }
 
     #[test]

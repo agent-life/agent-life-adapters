@@ -28,6 +28,7 @@ dependencies = [
  "alf-core",
  "anyhow",
  "chrono",
+ "fs2",
  "ignore",
  "md-5",
  "pretty_assertions",

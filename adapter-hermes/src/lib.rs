@@ -26,7 +26,9 @@ pub use alf_core::adapter::{
     WorkspaceEnumeration,
 };
 pub use alf_core::Adapter;
+use alf_core::{Edit, EditResult};
 
+mod apply;
 pub mod config_parser;
 pub mod curated_parser;
 pub mod export;
@@ -95,5 +97,14 @@ impl Adapter for HermesAdapter {
     /// correct (the OpenClaw posture).
     fn discover_agents(&self, install: &Path) -> Result<Vec<AgentBinding>> {
         export::discover_agents(install)
+    }
+
+    fn apply_edits(
+        &self,
+        binding: &AgentBinding,
+        alf_agent_id: Uuid,
+        edits: &[Edit],
+    ) -> Result<Vec<EditResult>> {
+        Ok(apply::apply_edits(&binding.workspace, alf_agent_id, edits))
     }
 }

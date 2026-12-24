@@ -13,6 +13,7 @@
 //!   quiesce window).
 //! - **`memory/`** (markdown backend) — recursive, `.git/` pruned.
 //! - **`ROOT_FILES`** (SOUL/IDENTITY/AGENTS/USER/TOOLS/HEARTBEAT .md).
+//! - **The same files and `MEMORY.md` in the own folder of the agent.**
 //! - **`config.toml`** at the install root.
 //! - **AIEOS `identity.json`** — path from `config.toml`; may be absolute /
 //!   outside the install.
@@ -25,8 +26,12 @@ use std::path::{Path, PathBuf};
 use alf_core::include::IncludeList;
 use alf_core::WatchSpec;
 
+use crate::agent_files::own_paths;
 use crate::config_parser;
-use crate::export::{brain_db_path, resolve_brain_db, zeroclaw_home, ROOT_FILES};
+use crate::export::{
+    brain_db_path, discover_agents, resolve_brain_db, slice_target_for, zeroclaw_home, SliceTarget,
+    ROOT_FILES,
+};
 
 /// Build the ZeroClaw watch surface for `workspace`.
 pub fn watch_paths(workspace: &Path) -> Vec<WatchSpec> {
@@ -68,6 +73,31 @@ pub fn watch_paths(workspace: &Path) -> Vec<WatchSpec> {
     specs.push(WatchSpec {
         id: "root-files".into(),
         roots: ROOT_FILES.iter().map(|n| install.join(n)).collect(),
+        recursive: false,
+        exclude: Vec::new(),
+        tracked: false,
+        sqlite: false,
+        rediscover: false,
+        resurface: false,
+    });
+
+    // The files in the own folder of the agent. For the install root itself, the
+    // agent is not known, so each agent counts.
+    let raw_toml = std::fs::read_to_string(install.join("config.toml")).unwrap_or_default();
+    let aliases = match slice_target_for(workspace, &install) {
+        SliceTarget::Bound { alias, .. } => vec![alias],
+        SliceTarget::Sole => discover_agents(&install)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|agent| agent.runtime_agent)
+            .collect(),
+    };
+    let own = aliases
+        .iter()
+        .flat_map(|alias| own_paths(&install, &raw_toml, alias));
+    specs.push(WatchSpec {
+        id: "agent-files".into(),
+        roots: own.map(|path| install.join(path)).collect(),
         recursive: false,
         exclude: Vec::new(),
         tracked: false,

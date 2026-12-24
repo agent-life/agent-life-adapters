@@ -492,6 +492,7 @@ pub fn enumerate_workspace(workspace: &Path) -> Result<WorkspaceEnumeration> {
         excluded_by_alfignore: enumeration.excluded_by_alfignore,
         total_size,
         warnings,
+        private_memories_left_out: 0,
     })
 }
 
@@ -753,6 +754,7 @@ pub fn export(workspace: &Path, output: &Path) -> Result<ExportReport> {
         excluded_by_alfignore,
         missing_includes,
         warnings: Vec::new(),
+        private_memories_left_out: 0,
     })
 }
 

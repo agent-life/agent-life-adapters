@@ -4,7 +4,8 @@
 //! |---|---|
 //! | Row of `brain.db` | Update or delete the row, see [`crate::row_edits`] |
 //! | Section of `memory/**/*.md`, when the export reads no `brain.db` | Replace or remove the section |
-//! | New memory record | New row of `brain.db` with the category `core` |
+//! | Section of the `MEMORY.md` in the own folder of the agent | Replace or remove the section |
+//! | New memory record | New row of `brain.db` with the category `core`, or new section of this `MEMORY.md` when the agent has the Markdown backend |
 //! | Episodic row, daily file, session file | None: the edit fails |
 //! | Identity blocks and the user profile | Replace the file |
 //! | Identity in the AIEOS format | None: the edit fails |
@@ -19,6 +20,7 @@ use alf_core::curation::files::{check_target, replace_if_unchanged};
 use alf_core::curation::markdown;
 use alf_core::{content_hash, AgentBinding, Edit, EditResult, Layer, Operation, Outcome};
 
+use crate::agent_files::{AgentFiles, MEMORY_FILE};
 use crate::config_parser::{agent_setting, IdentityFormat, MemoryBackend, ZeroClawConfig};
 use crate::export::{discover_agents, load_config, resolve_brain_db, zeroclaw_home};
 use crate::identity_parser::{load_aieos_json, read_optional};
@@ -63,6 +65,8 @@ struct StoreFile {
     /// of this record and of equal sections, but an edit names the ID from
     /// before the first write. So the keys keep their values.
     keys: Vec<String>,
+    /// Only the backup of this agent holds the file.
+    own: bool,
 }
 
 /// Where the export reads the memory of the agent.
@@ -82,6 +86,11 @@ struct Store {
     /// The identity of the agent is an AIEOS document.
     aieos: bool,
     files: Vec<StoreFile>,
+    /// The agent keeps its memory in the `MEMORY.md` of its own folder.
+    create_in_file: bool,
+    /// Another agent that uses the folder of this one.
+    shared_with: Option<String>,
+    alf_agent_id: Uuid,
 }
 
 impl Store {
@@ -93,6 +102,7 @@ impl Store {
         let config = load_config(&install)?;
         let alias = binding.runtime_agent.clone();
         let memory = memory_store(&install, &config, binding, alf_agent_id)?;
+        let agent_files = AgentFiles::find(&install, &config.raw_toml, Some(&alias));
 
         let mut files = Vec::new();
         if matches!(memory, Memory::Files(_)) {
@@ -105,22 +115,45 @@ impl Store {
                     path,
                     text,
                     keys: ids.iter().map(Uuid::to_string).collect(),
+                    own: false,
                 });
             }
         }
+        // The export reads no records from a file that is not text.
+        let own_memory = agent_files.own_path(MEMORY_FILE).and_then(|path| {
+            let text = fs::read_to_string(install.join(path)).ok()?;
+            Some((path.to_string(), text))
+        });
+        let backend = agent_setting(&config.raw_toml, &alias, "memory", "backend");
+        let create_in_file = own_memory.is_some()
+            && backend.map_or(config.memory_backend == MemoryBackend::Markdown, |own| {
+                own == "markdown"
+            });
+        if let Some((path, text)) = own_memory {
+            let ids = record_ids(alf_agent_id, MEMORY_FILE, &split_markdown_sections(&text));
+            files.push(StoreFile {
+                layer: Layer::Memory,
+                path,
+                text,
+                keys: ids.iter().map(Uuid::to_string).collect(),
+                own: true,
+            });
+        }
         let principal = alf_core::ids::principal_id(alf_agent_id, "human").to_string();
-        for (layer, key, path) in [
+        for (layer, key, name) in [
             (Layer::Identity, "soul", "SOUL.md"),
             (Layer::Identity, "identity_profile", "IDENTITY.md"),
             (Layer::Identity, "operating_instructions", "AGENTS.md"),
             (Layer::Principal, principal.as_str(), "USER.md"),
         ] {
+            let path = agent_files.path(name);
             if let Some(text) = read_optional(&install, path) {
                 files.push(StoreFile {
                     layer,
                     path: path.to_string(),
                     text,
                     keys: vec![key.to_string()],
+                    own: agent_files.own_path(name).is_some(),
                 });
             }
         }
@@ -136,6 +169,9 @@ impl Store {
             memory,
             aieos,
             files,
+            create_in_file,
+            shared_with: agent_files.shared_with,
+            alf_agent_id,
         })
     }
 
@@ -146,12 +182,13 @@ impl Store {
         if edit.layer == Layer::Identity && self.aieos {
             bail!("AIEOS identity: edit it in the AIEOS file");
         }
-        if edit.layer == Layer::Memory {
+        if edit.operation == Operation::Create {
+            if self.create_in_file {
+                return self.create_section(edit);
+            }
             if let Memory::Unsupported(reason) = &self.memory {
                 bail!("{reason}");
             }
-        }
-        if edit.operation == Operation::Create {
             let content = new_content(edit)?;
             return match &mut self.memory {
                 Memory::Rows(rows) => rows.create(edit, content),
@@ -171,10 +208,14 @@ impl Store {
         if let Some((f, index)) = found {
             return self.change_text(edit, key, f, index);
         }
-        if let (Layer::Memory, Memory::Rows(rows)) = (edit.layer, &mut self.memory) {
-            if let Some(outcome) = rows.change(edit, key)? {
-                return Ok(outcome);
+        match (edit.layer, &mut self.memory) {
+            (Layer::Memory, Memory::Rows(rows)) => {
+                if let Some(outcome) = rows.change(edit, key)? {
+                    return Ok(outcome);
+                }
             }
+            (Layer::Memory, Memory::Unsupported(reason)) => bail!("{reason}"),
+            _ => {}
         }
         if edit.operation == Operation::Delete {
             return Ok(Outcome::AlreadyApplied {
@@ -195,19 +236,7 @@ impl Store {
                 file.path
             );
         }
-        // The export of each agent holds the files of the install folder.
-        let agents = discover_agents(&self.install)?;
-        if let Some(other) = agents
-            .iter()
-            .find(|agent| agent.default_enabled && agent.runtime_agent != self.alias)
-        {
-            bail!(
-                "{} belongs also to the agent `{}` of this ZeroClaw install, so an edit of one \
-                 agent must not change it",
-                file.path,
-                other.runtime_agent
-            );
-        }
+        self.check_owner(file)?;
         check_target(&self.install, &file.path)?;
 
         let new = match edit.operation {
@@ -252,6 +281,73 @@ impl Store {
             wrote,
         })
     }
+
+    /// Fails when another agent also uses the file.
+    fn check_owner(&self, file: &StoreFile) -> Result<()> {
+        let other = if file.own {
+            self.shared_with.clone()
+        } else {
+            // The export of each agent holds the files of the install folder.
+            let mut agents = discover_agents(&self.install)?.into_iter();
+            agents
+                .find(|agent| agent.default_enabled && agent.runtime_agent != self.alias)
+                .map(|agent| agent.runtime_agent)
+        };
+        if let Some(other) = other {
+            bail!(
+                "{} belongs also to the agent `{other}` of this ZeroClaw install, so an edit of \
+                 one agent must not change it",
+                file.path
+            );
+        }
+        Ok(())
+    }
+
+    /// Add a section at the end of the `MEMORY.md` in the folder of the agent.
+    fn create_section(&mut self, edit: &Edit) -> Result<Outcome> {
+        let content = new_content(edit)?;
+        let own_memory = |file: &StoreFile| file.own && file.layer == Layer::Memory;
+        let f = self.files.iter().position(own_memory);
+        let f = f.context("the agent has no MEMORY.md")?;
+        let file = &self.files[f];
+        self.check_owner(file)?;
+        check_target(&self.install, &file.path)?;
+
+        let key_of = |sections: &[_], index: usize| {
+            record_ids(self.alf_agent_id, MEMORY_FILE, sections)[index].to_string()
+        };
+        let sections = split_markdown_sections(&file.text);
+        let texts = sections.iter().map(|s| s.content.as_str());
+        if let Some(index) = markdown::find_section(texts, content, split_markdown_sections) {
+            return Ok(Outcome::AlreadyApplied {
+                target_key: key_of(&sections, index),
+                written_hash: Some(content_hash(&sections[index].content)),
+            });
+        }
+
+        let section = markdown::new_section(content, split_markdown_sections);
+        let text = markdown::add_section(&file.text, &section, split_markdown_sections)?;
+        if !replace_if_unchanged(&self.install, &file.path, Some(&file.text), &text)? {
+            return Ok(Outcome::Deferred {
+                reason: format!("{} changed while alf applied the edits", file.path),
+            });
+        }
+        // `add_section` checked that the new section is the last record.
+        let sections = split_markdown_sections(&text);
+        let index = sections.len() - 1;
+        let key = key_of(&sections, index);
+        let written_hash = content_hash(&sections[index].content);
+        let wrote = vec![self.install.join(&file.path)];
+
+        let file = &mut self.files[f];
+        file.keys.push(key.clone());
+        file.text = text;
+        Ok(Outcome::Applied {
+            target_key: key,
+            written_hash: Some(written_hash),
+            wrote,
+        })
+    }
 }
 
 /// The memory store of the agent, with the rules of the export.
@@ -289,7 +385,7 @@ fn memory_store(
             }
             _ => {
                 "alf does not add a record to the Markdown memory of ZeroClaw: the agent keeps it \
-                 in MEMORY.md, and the export does not read that file"
+                 in the MEMORY.md of its folder, and the backup has no such file"
             }
         }));
     };

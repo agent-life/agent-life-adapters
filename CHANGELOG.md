@@ -1,7 +1,15 @@
 ## [Unreleased]
 
+### Added
+
+- **The files of each ZeroClaw agent are in its backup.** `alf` now reads `SOUL.md`,
+  `IDENTITY.md`, `AGENTS.md`, `USER.md`, `TOOLS.md`, `HEARTBEAT.md` and `MEMORY.md` in
+  `agents/<alias>/workspace`, or in the folder of `[agents.<alias>.workspace] path`. A restore
+  brings them back, and it replaces the files of this agent.
+
 ### Changed
 
+- **A delta no longer carries the text of a deleted memory.** The service needs only its ID.
 - **Hermes `MEMORY.md` splits into entries as Hermes reads them.** An entry ends only at a `§`
   on a line of its own. Before, `alf` also split at a `§` inside a line, so it could store one
   entry as several records. If your file has such an entry, the next `alf sync` replaces those
@@ -10,6 +18,13 @@
 
 ### Fixed
 
+- **Private ZeroClaw memories stay on the host.** ZeroClaw 0.9.1 can keep a memory for one person.
+  `alf` exported it without its owner, so a restore made it a shared memory. Now the backup leaves
+  it out, and `private_memories_left_out` in the output of `alf sync` and `alf export` says how
+  many. A restore no longer deletes the private memories of the host. Older snapshots and deltas in
+  the service still hold the ones that an older `alf` uploaded.
+- **A restore no longer adds a WAL file to a ZeroClaw database that the host already has.** SQLite
+  wrote the pages of this file into the database.
 - **ZeroClaw memory with no `[memory]` section.** `alf` now exports the `brain.db` memory of a
   ZeroClaw install whose `config.toml` has no `[memory]` section. ZeroClaw uses SQLite in that
   case, and its bare install writes no such section. Before, the export held no memory records.

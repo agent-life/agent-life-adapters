@@ -439,6 +439,44 @@ fn create_finds_its_record_on_a_later_day() {
     );
 }
 
+/// A new text that would split becomes one record: its headings go down.
+#[test]
+fn create_with_several_headings_is_one_record() {
+    let ws = Workspace::new(&[("MEMORY.md", "## Old\r\ntext\r\n")]);
+    ws.apply_one(
+        create("# Deploys\n\n## When\nTuesdays.\n\n## How\n```\n## a comment\n```\n"),
+        "MEMORY.md",
+    );
+    let deploys = "## Old\r\ntext\r\n\r\n## Deploys\r\n\r\n### When\r\nTuesdays.\r\n\r\n\
+                   ### How\r\n```\r\n## a comment\r\n```\r\n";
+    assert_eq!(ws.text("MEMORY.md"), deploys);
+
+    let two = "## A\none\n\n### B\ntwo\n\n## C\nthree";
+    ws.apply_one(create(two), "MEMORY.md");
+    let text = ws.text("MEMORY.md");
+    let new = text.strip_prefix(deploys).unwrap();
+    assert!(new.starts_with("\r\n## Note 20"), "{new}");
+    let body = "\r\n### A\r\none\r\n\r\n#### B\r\ntwo\r\n\r\n### C\r\nthree\r\n";
+    assert!(new.ends_with(body), "{new}");
+
+    // Another text is another record.
+    ws.apply_one(create("## A\none\n\n### B\ntwo\n\n## C\nfour"), "MEMORY.md");
+    assert_eq!(ws.export().records.len(), 4);
+
+    // The second run on a later day.
+    let stored = "## Note 2020-01-31\n### A\none\n\n#### B\ntwo\n\n### C\nthree";
+    let ws = Workspace::new(&[("MEMORY.md", stored)]);
+    let target_key = ws.export().records[0].id.to_string();
+    let written_hash = Some(content_hash(stored));
+    assert_eq!(
+        ws.refuse(create(two)),
+        Outcome::AlreadyApplied {
+            target_key,
+            written_hash
+        }
+    );
+}
+
 #[test]
 fn conflict_and_gone_targets() {
     let ws = Workspace::standard();
@@ -536,7 +574,7 @@ fn text_that_one_record_cannot_hold() {
     ] {
         ws.refuse_reason(update(record, text));
     }
-    for text in ["", "## Heading only", "intro\n\n## Two\n2"] {
+    for text in ["", "## Heading only"] {
         ws.refuse_reason(create(text));
     }
 }

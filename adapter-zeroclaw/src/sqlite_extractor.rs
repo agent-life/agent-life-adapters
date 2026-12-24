@@ -20,6 +20,7 @@ use alf_core::{
     SourceProvenance, TemporalMetadata,
 };
 
+use crate::brain_db::shared_condition;
 use crate::config_parser::ZeroClawConfig;
 
 // ---------------------------------------------------------------------------
@@ -59,6 +60,7 @@ struct MemoryRow {
 /// `zc_agent_id` is the ZeroClaw `agents.id` the slice is filtered by;
 /// `alf_agent_id` becomes each record's ALF `agent_id`. Returns an empty vec
 /// when the `memories` table is absent (lazy store) or the agent has no rows.
+/// The slice does not hold the private rows, see [`count_private_rows`].
 pub fn records_from_conn(
     conn: &Connection,
     config: &ZeroClawConfig,
@@ -98,6 +100,20 @@ pub fn records_from_conn(
     Ok(records)
 }
 
+/// How many private rows of the agent [`records_from_conn`] leaves out.
+pub(crate) fn count_private_rows(conn: &Connection, zc_agent_id: &str) -> Result<u64> {
+    let shared = shared_condition(conn)?;
+    if shared == "1" {
+        return Ok(0);
+    }
+    let count: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM memories WHERE agent_id = ?1 AND NOT ({shared})"),
+        [zc_agent_id],
+        |row| row.get(0),
+    )?;
+    Ok(count as u64)
+}
+
 /// ALF record id for a brain.db row's native id: the native UUID when it
 /// parses, else a DETERMINISTIC v5 fallback (a random one would churn every
 /// export — WP4.1 §8.3). Shared by the row mapper and the supersession map so
@@ -124,11 +140,12 @@ fn read_agent_rows(conn: &Connection, zc_agent_id: &str) -> Result<Vec<MemoryRow
         return Ok(Vec::new());
     }
 
-    let mut stmt = conn.prepare(
+    let shared = shared_condition(conn)?;
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, key, content, category, embedding, created_at, updated_at, \
                 session_id, namespace, importance, superseded_by \
-         FROM memories WHERE agent_id = ?1 ORDER BY created_at ASC",
-    )?;
+         FROM memories WHERE agent_id = ?1 AND {shared} ORDER BY created_at ASC"
+    ))?;
 
     let rows = stmt
         .query_map([zc_agent_id], |row| {

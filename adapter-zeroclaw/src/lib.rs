@@ -30,6 +30,7 @@ pub use alf_core::adapter::{
 pub use alf_core::{Adapter, AgentBinding};
 use alf_core::{Edit, EditResult};
 
+mod agent_files;
 mod apply;
 pub mod brain_db;
 pub mod config_parser;

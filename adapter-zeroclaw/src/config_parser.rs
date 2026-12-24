@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -330,9 +330,19 @@ pub(crate) fn agent_setting(
     section: &str,
     key: &str,
 ) -> Option<String> {
+    agent_text(raw_toml, alias, section, key).map(|value| value.to_lowercase())
+}
+
+/// The folder that `[agents.<alias>.workspace] path` names. ZeroClaw then uses
+/// it in place of `agents/<alias>/workspace`.
+pub(crate) fn agent_workspace_path(raw_toml: &str, alias: &str) -> Option<PathBuf> {
+    agent_text(raw_toml, alias, "workspace", "path").map(PathBuf::from)
+}
+
+fn agent_text(raw_toml: &str, alias: &str, section: &str, key: &str) -> Option<String> {
     let config: toml::Value = raw_toml.parse().ok()?;
     let value = config.get("agents")?.get(alias)?.get(section)?.get(key)?;
-    value.as_str().map(str::to_lowercase)
+    value.as_str().map(str::to_string)
 }
 
 // ---------------------------------------------------------------------------

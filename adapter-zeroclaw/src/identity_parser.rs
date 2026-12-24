@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use alf_core::{Identity, Linguistics, Names, ProseIdentity, Psychology, StructuredIdentity};
 
+use crate::agent_files::AgentFiles;
 use crate::config_parser::{IdentityFormat, ZeroClawConfig};
 
 // ---------------------------------------------------------------------------
@@ -23,15 +24,17 @@ use crate::config_parser::{IdentityFormat, ZeroClawConfig};
 
 /// Parse identity from a ZeroClaw workspace.
 ///
-/// Returns `None` if no identity files are found.
+/// `files` says where the agent keeps its text files. Returns `None` if no
+/// identity files are found.
 pub fn parse_identity(
     workspace: &Path,
+    files: &AgentFiles,
     config: &ZeroClawConfig,
     agent_id: Uuid,
 ) -> Result<Option<Identity>> {
     match config.identity_format {
-        IdentityFormat::Aieos => parse_aieos_identity(workspace, config, agent_id),
-        IdentityFormat::OpenClaw => parse_openclaw_identity(workspace, agent_id),
+        IdentityFormat::Aieos => parse_aieos_identity(workspace, files, config, agent_id),
+        IdentityFormat::OpenClaw => parse_openclaw_identity(workspace, files, agent_id),
     }
 }
 
@@ -72,10 +75,14 @@ pub fn detect_agent_name(workspace: &Path, config: &ZeroClawConfig) -> String {
 // OpenClaw-format identity
 // ---------------------------------------------------------------------------
 
-fn parse_openclaw_identity(workspace: &Path, agent_id: Uuid) -> Result<Option<Identity>> {
-    let soul = read_optional(workspace, "SOUL.md");
-    let identity_md = read_optional(workspace, "IDENTITY.md");
-    let agents = read_optional(workspace, "AGENTS.md");
+fn parse_openclaw_identity(
+    workspace: &Path,
+    files: &AgentFiles,
+    agent_id: Uuid,
+) -> Result<Option<Identity>> {
+    let soul = read_optional(workspace, files.path("SOUL.md"));
+    let identity_md = read_optional(workspace, files.path("IDENTITY.md"));
+    let agents = read_optional(workspace, files.path("AGENTS.md"));
 
     if soul.is_none() && identity_md.is_none() && agents.is_none() {
         return Ok(None);
@@ -94,9 +101,9 @@ fn parse_openclaw_identity(workspace: &Path, agent_id: Uuid) -> Result<Option<Id
         agent_id,
         version: 1,
         updated_at: alf_core::ids::newest_mtime([
-            workspace.join("SOUL.md"),
-            workspace.join("IDENTITY.md"),
-            workspace.join("AGENTS.md"),
+            workspace.join(files.path("SOUL.md")),
+            workspace.join(files.path("IDENTITY.md")),
+            workspace.join(files.path("AGENTS.md")),
         ]),
         structured: Some(StructuredIdentity {
             names: Some(Names {
@@ -133,6 +140,7 @@ fn parse_openclaw_identity(workspace: &Path, agent_id: Uuid) -> Result<Option<Id
 
 fn parse_aieos_identity(
     workspace: &Path,
+    files: &AgentFiles,
     config: &ZeroClawConfig,
     agent_id: Uuid,
 ) -> Result<Option<Identity>> {
@@ -142,7 +150,7 @@ fn parse_aieos_identity(
         Some(j) => j,
         None => {
             // Fallback to OpenClaw format if AIEOS source isn't available
-            return parse_openclaw_identity(workspace, agent_id);
+            return parse_openclaw_identity(workspace, files, agent_id);
         }
     };
 
@@ -230,9 +238,9 @@ fn parse_aieos_identity(
         .unwrap_or_default();
 
     // Also load any OpenClaw prose files that may coexist
-    let soul = read_optional(workspace, "SOUL.md");
-    let identity_md = read_optional(workspace, "IDENTITY.md");
-    let agents = read_optional(workspace, "AGENTS.md");
+    let soul = read_optional(workspace, files.path("SOUL.md"));
+    let identity_md = read_optional(workspace, files.path("IDENTITY.md"));
+    let agents = read_optional(workspace, files.path("AGENTS.md"));
 
     let prose = if soul.is_some() || identity_md.is_some() || agents.is_some() {
         Some(ProseIdentity {
@@ -273,9 +281,9 @@ fn parse_aieos_identity(
         agent_id,
         version: 1,
         updated_at: alf_core::ids::newest_mtime([
-            workspace.join("SOUL.md"),
-            workspace.join("IDENTITY.md"),
-            workspace.join("AGENTS.md"),
+            workspace.join(files.path("SOUL.md")),
+            workspace.join(files.path("IDENTITY.md")),
+            workspace.join(files.path("AGENTS.md")),
         ]),
         structured: Some(StructuredIdentity {
             names: Some(Names {
@@ -396,7 +404,7 @@ mod tests {
         .unwrap();
 
         let config = default_config();
-        let id = parse_identity(ws, &config, Uuid::new_v4())
+        let id = parse_identity(ws, &AgentFiles::default(), &config, Uuid::new_v4())
             .unwrap()
             .unwrap();
 
@@ -416,7 +424,7 @@ mod tests {
         fs::write(ws.join("SOUL.md"), "# Agent\n\nMinimal.\n").unwrap();
 
         let config = default_config();
-        let id = parse_identity(ws, &config, Uuid::new_v4())
+        let id = parse_identity(ws, &AgentFiles::default(), &config, Uuid::new_v4())
             .unwrap()
             .unwrap();
         assert!(id.prose.unwrap().identity_profile.is_none());
@@ -426,7 +434,8 @@ mod tests {
     fn no_identity_files_returns_none() {
         let tmp = tempfile::tempdir().unwrap();
         let config = default_config();
-        let result = parse_identity(tmp.path(), &config, Uuid::new_v4()).unwrap();
+        let result =
+            parse_identity(tmp.path(), &AgentFiles::default(), &config, Uuid::new_v4()).unwrap();
         assert!(result.is_none());
     }
 
@@ -456,7 +465,7 @@ mod tests {
         config.identity_format = IdentityFormat::Aieos;
         config.aieos_path = Some("identity.json".into());
 
-        let id = parse_identity(ws, &config, Uuid::new_v4())
+        let id = parse_identity(ws, &AgentFiles::default(), &config, Uuid::new_v4())
             .unwrap()
             .unwrap();
         assert_eq!(id.source_format.as_deref(), Some("aieos"));
@@ -485,7 +494,7 @@ mod tests {
         config.identity_format = IdentityFormat::Aieos;
         config.aieos_inline = Some(r#"{"identity":{"names":{"first":"Inline"}}}"#.into());
 
-        let id = parse_identity(tmp.path(), &config, Uuid::new_v4())
+        let id = parse_identity(tmp.path(), &AgentFiles::default(), &config, Uuid::new_v4())
             .unwrap()
             .unwrap();
         let s = id.structured.unwrap();
@@ -502,7 +511,7 @@ mod tests {
         config.identity_format = IdentityFormat::Aieos;
         // No aieos_path or aieos_inline — should fall back to openclaw files
 
-        let id = parse_identity(ws, &config, Uuid::new_v4())
+        let id = parse_identity(ws, &AgentFiles::default(), &config, Uuid::new_v4())
             .unwrap()
             .unwrap();
         assert_eq!(id.source_format.as_deref(), Some("openclaw"));

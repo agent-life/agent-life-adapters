@@ -305,10 +305,19 @@ Export an agent's complete state from a framework workspace to an `.alf` archive
       "memory_records": 47,
       "file_size": 102400,
       "excluded_by_alfignore": 0,
+      "private_memories_left_out": 0,
       "warnings": ["2 key(s) in ~/.hermes/.env are not backed up in the ALF vault …"]
     }
 
 `warnings` (omitted when empty) carries non-fatal adapter advisories. The Hermes adapter uses it to flag API keys in `~/.hermes/.env` that are not in the encrypted vault — vault them with [`alf vault add`](#alf-vault) so they travel with the agent. `alf sync` prints the same advisories. ALF never copies plaintext `.env` into the archive.
+
+### ZeroClaw: private memories and agent files
+
+**Private memories stay on the host.** ZeroClaw 0.9.1 can keep a memory for one person: a row of `brain.db` with a `principal_id`. `alf export` and `alf sync` leave these rows out. `private_memories_left_out` says how many. It is always present, and it is 0 for other runtimes. alf also leaves out the raw copy of a database that can hold such rows, and a warning names the file. The other memories of the database are in the backup as records. `alf restore` and `alf import` do not change the private rows of the host.
+
+Snapshots and deltas that an alf before this version uploaded can hold private memories, with no owner. The next `alf sync` deletes them from the current state. The stored snapshots and deltas keep them. A restore from such an old state onto a new host makes them shared memories.
+
+**The files of each agent are in its backup.** These are `SOUL.md`, `IDENTITY.md`, `AGENTS.md`, `USER.md`, `TOOLS.md`, `HEARTBEAT.md` and `MEMORY.md` in `agents/<alias>/workspace`, or in the folder of `[agents.<alias>.workspace] path`. The sections of `MEMORY.md` are memory records. A restore replaces these files of the agent, but not the same files in the install folder, which all agents share. alf reads no files when the folder is outside the ZeroClaw folder or belongs to another agent, and it gives a warning. `.alfignore` patterns are relative to the install folder.
 
 ---
 
@@ -402,13 +411,14 @@ Sync takes no vault-key flags: it carries the agent's ALF vault (Layer 4) into t
         "identity": true
       },
       "snapshot_path": "/home/user/.alf/state/a1b2c3d4-snapshot.alf",
+      "private_memories_left_out": 0,
       "no_changes": false,
       "recovered": false,
       "agent": { "runtime_agent": "main", "alf_agent_id": "a1b2c3d4-…", "source": "sole_enabled" }
     }
 
 `agent` reports which agent was synced and how it was selected (`flag`, `env`,
-or `sole_enabled`). `changes.creates/updates/deletes` count **memory** records. The per-layer fields are each omitted when that layer is unchanged: `credentials` (Layer 4) and `principals` (Layer 2) count create/update/delete **by id**, and `identity` (Layer 1) is a boolean. A tracked-file change instead produces a re-snapshot (`"delta": false`).
+or `sole_enabled`). `private_memories_left_out` counts the ZeroClaw memories that stay on the host, see [private memories](#zeroclaw-private-memories-and-agent-files). `changes.creates/updates/deletes` count **memory** records. The per-layer fields are each omitted when that layer is unchanged: `credentials` (Layer 4) and `principals` (Layer 2) count create/update/delete **by id**, and `identity` (Layer 1) is a boolean. A tracked-file change instead produces a re-snapshot (`"delta": false`).
 
 ### JSON Output (success — no changes)
 
@@ -417,6 +427,7 @@ or `sole_enabled`). `changes.creates/updates/deletes` count **memory** records. 
       "sequence": 5,
       "delta": false,
       "snapshot_path": "/home/user/.alf/state/a1b2c3d4-snapshot.alf",
+      "private_memories_left_out": 0,
       "no_changes": true,
       "recovered": false,
       "agent": { "runtime_agent": "main", "alf_agent_id": "a1b2c3d4-…", "source": "sole_enabled" }
@@ -434,6 +445,7 @@ When `--recover` ran — a missing **or** diverged base was re-pulled from the c
       "delta": true,
       "changes": { "creates": 0, "updates": 0, "deletes": 0 },
       "snapshot_path": "/home/user/.alf/state/a1b2c3d4-snapshot.alf",
+      "private_memories_left_out": 0,
       "no_changes": false,
       "recovered": true,
       "agent": { "runtime_agent": "main", "alf_agent_id": "a1b2c3d4-…", "source": "sole_enabled" }
@@ -1048,7 +1060,7 @@ Set `embedding_column` when the table holds an embedding of the content. An edit
 
 | `chunking` | New record | Rule for the `glob` |
 |---|---|---|
-| `by_heading` | A section at the end of the file. A text that does not start with `## ` gets the heading `## Note <date>`. | It names one file, as in `MEMORY.md`. alf makes the file when it does not exist. |
+| `by_heading` | A section at the end of the file. A text that does not start with `## ` gets the heading `## Note <date>`. A text that would split into several records becomes one record: all its headings go one level down, and a level-1 heading at its start becomes the heading of the record. With a level-1 heading at any other place, they go down two levels. | It names one file, as in `MEMORY.md`. alf makes the file when it does not exist. |
 | `per_file` | A new file. `curated-<edit ID>` takes the place of the `*`. | The file name has one `*`, as in `notes/*.md` or `notes/**/*.md`. The folder exists. |
 | `sqlite_rows` | A new row with the ID and the content. | It names one database, which exists. |
 

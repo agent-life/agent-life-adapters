@@ -57,6 +57,9 @@ pub(crate) struct SyncResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     changes: Option<SyncChanges>,
     snapshot_path: String,
+    /// How many private memories stay on the host: ZeroClaw memories that belong
+    /// to one person.
+    private_memories_left_out: u64,
     no_changes: bool,
     /// True iff this sync invocation pulled the cloud base because the local
     /// base was missing (i.e. went through the `--recover` path).
@@ -90,6 +93,8 @@ struct SyncAllEntry {
     alf_agent_id: Uuid,
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    private_memories_left_out: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     sequence: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     no_changes: Option<bool>,
@@ -107,6 +112,7 @@ struct SyncAllEntry {
 /// several and the single-agent path emits exactly one JSON object. `pub(crate)`
 /// so the MCP `alf_sync` tool can drive [`run_one_agent`] and render the outcome.
 pub(crate) struct SyncOutcome {
+    private_memories_left_out: u64,
     sequence: u64,
     delta: bool,
     changes: Option<SyncChanges>,
@@ -544,6 +550,7 @@ pub(crate) fn build_sync_result(outcome: SyncOutcome, selected: &SelectedAgent) 
         sequence: outcome.sequence,
         delta: outcome.delta,
         changes: outcome.changes,
+        private_memories_left_out: outcome.private_memories_left_out,
         snapshot_path: outcome.snapshot_path.to_string_lossy().into(),
         no_changes: outcome.no_changes,
         recovered: outcome.recovered,
@@ -609,6 +616,7 @@ fn run_all(
                 runtime_agent: sel.alias.clone(),
                 alf_agent_id: sel.alf_agent_id,
                 ok: true,
+                private_memories_left_out: Some(outcome.private_memories_left_out),
                 sequence: Some(outcome.sequence),
                 no_changes: outcome.no_changes.then_some(true),
                 edits: outcome.edits,
@@ -628,6 +636,7 @@ fn run_all(
                     runtime_agent: sel.alias.clone(),
                     alf_agent_id: sel.alf_agent_id,
                     ok: false,
+                    private_memories_left_out: None,
                     sequence: None,
                     no_changes: None,
                     edits: None,
@@ -644,7 +653,7 @@ fn run_all(
         for r in &results {
             if r.ok {
                 println!(
-                    "{} {}  sequence={}{}",
+                    "{} {}  sequence={}{}{}",
                     "✓".green().bold(),
                     r.runtime_agent,
                     r.sequence.unwrap_or(0),
@@ -652,7 +661,8 @@ fn run_all(
                         "  (no changes)"
                     } else {
                         ""
-                    }
+                    },
+                    private_memories_line(r.private_memories_left_out.unwrap_or(0))
                 );
                 print_human_edits(r.edits.as_ref());
             } else {
@@ -872,6 +882,7 @@ pub(crate) fn sync_one(
     fault("before_report");
     edits.report(client, progress);
     (outcome.edits, outcome.wrote) = edits.finish();
+    outcome.private_memories_left_out = report.private_memories_left_out;
     Ok(outcome)
 }
 
@@ -909,13 +920,22 @@ fn check_identity_drift(selected: &SelectedAgent) -> Result<()> {
     Ok(())
 }
 
+/// One more line for the human output, or nothing.
+fn private_memories_line(count: u64) -> String {
+    match count {
+        0 => String::new(),
+        _ => format!("\n  Private memories left out: {count} (they stay on this host)"),
+    }
+}
+
 /// Human rendering for a single-agent sync outcome (labels match the pre-WP0
 /// output).
 fn print_human_outcome(outcome: &SyncOutcome, agent_id: Uuid) -> Result<()> {
     if outcome.no_changes {
         println!(
-            "{} No changes detected — already up to date",
-            "✓".green().bold()
+            "{} No changes detected — already up to date{}",
+            "✓".green().bold(),
+            private_memories_line(outcome.private_memories_left_out)
         );
         print_human_edits(outcome.edits.as_ref());
         return Ok(());
@@ -929,10 +949,11 @@ fn print_human_outcome(outcome: &SyncOutcome, agent_id: Uuid) -> Result<()> {
     };
     let state_path = state_file_path(agent_id)?;
     println!(
-        "{} {} (sequence: {})",
+        "{} {} (sequence: {}){}",
         "✓".green().bold(),
         label,
-        outcome.sequence
+        outcome.sequence,
+        private_memories_line(outcome.private_memories_left_out)
     );
     println!("  Snapshot base: {}", outcome.snapshot_path.display());
     println!("  State file:    {}", state_path.display());
@@ -1181,6 +1202,7 @@ fn execute_first_sync(
     clear_first_sync_inflight(agent_id);
 
     Ok(SyncOutcome {
+        private_memories_left_out: 0,
         sequence: upload.sequence,
         delta: false,
         changes: None,
@@ -1300,6 +1322,7 @@ fn execute_delta(
         fault("after_settle");
         persist_local(agent_id, upload.sequence, temp_alf, snapshot_path)?;
         return Ok(SyncOutcome {
+            private_memories_left_out: 0,
             sequence: upload.sequence,
             delta: false,
             changes: None,
@@ -1312,7 +1335,17 @@ fn execute_delta(
         });
     }
 
-    let delta_entries = compute_delta(&prev_records, &curr_records);
+    let mut delta_entries = compute_delta(&prev_records, &curr_records);
+    // The service needs only the id of a deleted record. Its text can be the
+    // reason of the delete, such as a memory that is now private.
+    for entry in &mut delta_entries {
+        if entry.operation == alf_core::manifest::DeltaOperation::Delete {
+            // The format allows no empty content.
+            entry.record.content = "(deleted)".into();
+            entry.record.raw_source_format = None;
+            entry.record.embeddings.clear();
+        }
+    }
     let cred_diff = diff_credentials(prev_creds.as_ref(), curr_creds.as_ref());
     let princ_diff = diff_principals(prev_principals.as_ref(), curr_principals.as_ref());
     let id_changed = identity_changed(prev_identity.as_ref(), curr_identity.as_ref());
@@ -1336,6 +1369,7 @@ fn execute_delta(
     {
         edits.settle(None, progress);
         return Ok(SyncOutcome {
+            private_memories_left_out: 0,
             sequence: base_sequence,
             delta: false,
             changes: None,
@@ -1509,6 +1543,7 @@ fn execute_delta(
     persist_local(agent_id, upload.sequence, temp_alf, snapshot_path)?;
 
     Ok(SyncOutcome {
+        private_memories_left_out: 0,
         sequence: upload.sequence,
         delta: true,
         changes: Some(SyncChanges {
@@ -1675,6 +1710,7 @@ mod tests {
                 identity: false,
             }),
             snapshot_path: "/x/base.alf".into(),
+            private_memories_left_out: 2,
             no_changes: false,
             recovered: false,
             edits: Some(EditsSummary {

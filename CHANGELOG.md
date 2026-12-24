@@ -1,3 +1,11 @@
+## [Unreleased]
+
+### Fixed
+
+- **`alf sync` works for a ZeroClaw agent that never ran.** ZeroClaw makes the folder
+  `agents/<alias>/workspace` when the agent first runs. Before that, the sync failed with
+  `locking …/.alf-include.lock: No such file or directory`.
+
 ## [1.3.0] - 2026-12-24
 
 ### Added

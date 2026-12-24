@@ -226,3 +226,13 @@ fn files_that_are_new_to_the_backup_go_up_once() {
     file.read_to_string(&mut soul).unwrap();
     assert_eq!(soul, "## SOUL.md\ntext\n");
 }
+
+#[test]
+fn an_agent_that_never_ran_syncs() {
+    let mut host = Host::new();
+    fs::remove_dir(host.path("agents/main/workspace")).unwrap();
+    let result = host.sync();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["delta"], false, "a first snapshot: {result}");
+    assert_eq!(host.sync()["no_changes"], true);
+}

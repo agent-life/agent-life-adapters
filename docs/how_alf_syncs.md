@@ -7,8 +7,8 @@ arise on **ephemeral runtimes** where the rootfs may have been wiped between
 boots.
 
 If you are debugging a production sync failure, jump straight to the
-[Ephemeral-runtime cases](#ephemeral-runtime-cases-the-primary-failure-surface)
-or the [Operator runbook](#operator-runbook).
+[Ephemeral-runtime cases](#8-ephemeral-runtime-cases-the-primary-failure-surface)
+or the [Operator runbook](#11-operator-runbook).
 
 ## 1. Overview and vocabulary
 
@@ -18,9 +18,11 @@ or the [Operator runbook](#operator-runbook).
 | **Workspace** | The directory the runtime reads and writes (e.g. `/config/.openclaw/workspace`). The live source of truth for the agent's state. |
 | **Snapshot** | A complete `.alf` archive of the agent's state at a point in time. |
 | **Delta** | An `.alf-delta` archive describing the *changes* since a base snapshot. |
-| **Sequence** | A monotonically increasing `u64` assigned by the cloud service. The first snapshot is at sequence 0; each subsequent delta advances the sequence by 1. |
+| **Sequence** | A monotonically increasing `u64` assigned by the cloud service. The first snapshot is at sequence 0. Each later delta or snapshot gets the next number (see [Section 6](#6-cloud-side-semantics)). |
 | **Local base** | A copy of the last successfully synced snapshot, kept under `~/.alf/state/{agent_id}-snapshot.alf`. Used as the base for computing the next delta. |
 | **State file** | `~/.alf/state/{agent_id}.toml`. Records the sequence number of the last successful sync, plus informational metadata. |
+| **Approved edit** | A change to a memory, an identity text, or the user profile. A person or a program makes it at the service. `alf` writes it into the workspace (see [Section 6.4](#64-approved-edits)). |
+| **Edits file** | `~/.alf/state/{agent_id}.edits.json`. Holds the results of approved edits until the service has them. |
 
 ## 2. The model in one sentence
 
@@ -30,18 +32,19 @@ Per-agent sync state is one optional number — `last_synced_sequence: Option<u6
 
 There are two independent on-disk stores that `alf sync` cares about:
 
-- **The workspace.** This is where the runtime stores everything the agent reads and writes — `SOUL.md`, `MEMORY.md`, daily logs, configuration, and so on. The workspace is the live, mutable source of truth for the agent's state. `alf` does not own this directory; the runtime does.
+- **The workspace.** This is where the runtime stores everything the agent reads and writes — `SOUL.md`, `MEMORY.md`, daily logs, configuration, and so on. The workspace is the live, mutable source of truth for the agent's state. `alf` does not own this directory; the runtime does. `alf sync` changes it only to write an approved edit (Section 6.4).
 - **The ALF state directory** at `~/.alf/state/`. This is `alf`'s private bookkeeping. It contains, per agent, a small TOML file with the last sync's sequence number, and a frozen `.alf` archive that records what the agent's state looked like at the moment of the last successful sync. The frozen archive is used purely as the base for computing the next delta — it is never the source the agent reads from.
 
-These two stores are decoupled. The workspace can be mutated freely between syncs; the state directory only changes when `alf sync` or `alf restore` runs.
+These two stores are decoupled. The workspace can be mutated freely between syncs. Only `alf` changes the state directory: `alf sync`, `alf restore`, `alf purge`, and the watch loop of `alf mcp serve`.
 
 ## 4. Layout of `~/.alf/state/`
 
-For each agent, two steady-state files and, only while a head restore is incomplete, one private transaction record:
+Each agent has two steady-state files. The edits file comes with the first answer about approved edits. A private transaction record exists only while a head restore is incomplete:
 
 ```
 ~/.alf/state/{agent_id}.toml                   ← state file
 ~/.alf/state/{agent_id}-snapshot.alf           ← local base snapshot
+~/.alf/state/{agent_id}.edits.json             ← results of approved edits
 ~/.alf/state/{agent_id}.restore-inflight.json  ← temporary head-restore guard
 ```
 
@@ -54,6 +57,8 @@ last_synced_at = "2026-05-09T18:42:11Z"
 ```
 
 `last_synced_sequence` is the sole sync-control variable. `last_synced_at` is **informational metadata**: written on every save, displayed by `alf help status`, and propagated into delta manifests as `base_timestamp`. It is **not read by any control flow** and exists only for human audit trails.
+
+The edits file does not decide the sync mode either. [Section 6.4](#64-approved-edits) describes it. `alf purge` deletes it with the other files of the agent.
 
 If the state file does not exist, the agent has never completed a sync (sequence is `None`). If the state file exists but the `-snapshot.alf` next to it is missing, the local base is incomplete — `alf sync` will refuse to push a delta until the base is reconstructed; see [`--recover`](#9-what---recover-does-and-does-not).
 
@@ -80,6 +85,8 @@ sequenceDiagram
 
     Note over CLI: Sync 2 (delta)
     Agent->>CLI: alf sync
+    CLI->>Cloud: GET /agents/{id}/edits/pending
+    Cloud-->>CLI: approved edits (none here)
     CLI->>CLI: export workspace -> temp.alf
     CLI->>State: read state.toml -> Some(0), base.alf present
     CLI->>CLI: compute delta(prev_base, temp) -> N changes
@@ -90,6 +97,8 @@ sequenceDiagram
 
     Note over CLI: Sync 3 (no-op)
     Agent->>CLI: alf sync
+    CLI->>Cloud: GET /agents/{id}/edits/pending
+    Cloud-->>CLI: approved edits (none here)
     CLI->>CLI: export workspace -> temp.alf
     CLI->>CLI: compute delta(prev_base, temp) -> 0 changes
     CLI-->>Agent: ok, no_changes: true
@@ -97,22 +106,26 @@ sequenceDiagram
 
 ## 6. Cloud-side semantics
 
-The CLI talks to two relevant endpoints in [`agent-life-service/lambda-snapshot-sync/src/handlers.rs`](../../agent-life-service/lambda-snapshot-sync/src/handlers.rs):
+The CLI talks to these endpoints. The first three are in [`agent-life-service/lambda-snapshot-sync/src/handlers.rs`](../../agent-life-service/lambda-snapshot-sync/src/handlers.rs):
 
-- `PUT /v1/agents/:id/snapshot` (and the presigned variant) — uploads a full snapshot. The server reads the agent's current `latest_sequence` and writes the new snapshot at that sequence. It then updates `latest_snapshot_seq` to that value.
+- `PUT /v1/agents/:id/snapshot` (and the presigned variant) — uploads a full snapshot. The first snapshot of an agent gets sequence 0. Each later snapshot gets a sequence of its own, `latest_sequence + 1`, as a delta does. The server then sets `latest_sequence` and `latest_snapshot_seq` to that value.
 - `POST /v1/agents/:id/deltas?base_sequence=N` — pushes a delta. The server validates the base sequence, writes the delta at `latest_sequence + 1`, and advances `latest_sequence`.
 - `GET /v1/agents/:id/restore` — returns the latest snapshot URL plus all deltas with `sequence > latest_snapshot_seq`. The CLI merges these into a complete archive locally.
+- `GET /v1/agents/:id/edits/pending` returns the approved edits that wait for this agent. See Section 6.4.
+- `POST /v1/agents/:id/edits/results` takes the results of these edits.
+
+An older service, for example a site that is not updated yet, gives a later snapshot the current sequence. `alf` works with both: it stores the sequence that the answer to the upload names.
 
 Two consequences worth noting:
 
-- **The first snapshot is at sequence 0.** Because `agents.latest_sequence` initialises to 0 and `insert_snapshot` reuses that value. So `last_synced_sequence == 0` does **not** mean "fresh agent" — it means "first snapshot has been uploaded." That ambiguity is exactly why `last_synced_sequence` is an `Option<u64>` in the state file rather than a bare `u64`. `None` is "never synced"; `Some(0)` is "synced once."
+- **The first snapshot is at sequence 0.** Because `agents.latest_sequence` initialises to 0 and the first snapshot keeps that value. So `last_synced_sequence == 0` does **not** mean "fresh agent" — it means "first snapshot has been uploaded." That ambiguity is exactly why `last_synced_sequence` is an `Option<u64>` in the state file rather than a bare `u64`. `None` is "never synced"; `Some(0)` is "synced once."
 - **Re-uploading a snapshot advances the snapshot floor.** If the CLI uploads a fresh snapshot when the cloud already has deltas, `latest_snapshot_seq` jumps forward and the older deltas become invisible to the *default* `restore` (the server filters `sequence > latest_snapshot_seq`). Prior snapshots and deltas are **retained** in the DB, so point-in-time restore (`--at-sequence N`) still works. A fresh snapshot is therefore a non-destructive **rollover**, not a history wipe — provided it contains the full current state. `alf sync` only does this deliberately (never to upload an empty/stale workspace); see §6.1.
 
 ### 6.1 Re-snapshot on tracked-file change (WP3)
 
 Arbitrary files the agent opts into syncing via `alf add` (tracked in `<workspace>/.alf-include.json`, stored under `raw/openclaw/`) are **opaque bytes** — the delta format carries only memory records and credentials, not arbitrary files. So when a tracked file is added, modified, or removed, `alf sync` cannot express that as a delta.
 
-Instead, in the delta path, `alf sync` compares the tracked files (and the include list / `.alf-sync-log.md`) in the freshly-exported archive against the local base snapshot. If anything tracked changed, it **uploads a full snapshot** (a rollover at the current sequence) rather than pushing a delta. The new snapshot is the complete current state, so superseding the intervening deltas for the default restore is correct and lossless. A memory-only sync still pushes an efficient delta.
+Instead, in the delta path, `alf sync` compares the tracked files (and the include list / `.alf-sync-log.md`) in the freshly-exported archive against the local base snapshot. If anything tracked changed, it **uploads a full snapshot** (a rollover with a new sequence) rather than pushing a delta. The new snapshot is the complete current state, so superseding the intervening deltas for the default restore is correct and lossless. A memory-only sync still pushes an efficient delta.
 
 Deletions are handled before export: if a tracked file no longer exists on disk, `alf sync` removes it from `.alf-include.json` and appends a note to `.alf-sync-log.md` (so the agent can later answer "what happened to notes.txt"). That removal is itself a tracked change, so it re-snapshots; on restore the file is simply absent.
 
@@ -141,6 +154,88 @@ What each workspace event now costs (asserted by lifecycle stage **Z14**):
 
 The reconciled records are written back into the export archive **before** anything is uploaded or persisted — one buffer feeds the delta diff, the tracked-file re-snapshot upload, and the local base (`replace_memory_records` in [`alf-core/src/rebuild.rs`](../alf-core/src/rebuild.rs)). That single-buffer rule is load-bearing: if the uploaded snapshot and the persisted base ever diverged, local and cloud record ids would part ways permanently. Consequences worth knowing: `created_at` is frozen at a record's first observation (stable partition assignment; updates may rewrite nominally "sealed" partitions — sealing is advisory, spec RFC pending); reconciliation runs only in `sync` (plain `alf export` is identity-naive and mints birth ids); an overwritten memory is gone from the *live* store because the agent chose to overwrite it, and stays recoverable via `alf restore --at-sequence N` (§10).
 
+A delete entry of a delta holds the ID of the record and not its text: `content` is `(deleted)`. The older snapshots and deltas in the cloud still hold the text.
+
+### 6.4 Approved edits
+
+An **approved edit** changes one memory, one text of the identity, or the user profile of an agent. A person makes it in the web app, or a program makes it with an API key that has this right. The service keeps the edit until the host of the agent asks for it. The service itself changes no memory: `alf` writes the edit into the workspace, and the same sync carries the change to the cloud.
+
+The workspace stays the source of truth. Before each write, `alf` compares the target with the text that the author of the edit saw. When the agent changed the target since then, `alf` writes nothing, and a person decides.
+
+**Steps.** `alf sync` does all steps under the lock of the agent:
+
+1. With `--recover`: rebuild the local base from the cloud (Section 9).
+2. Send the results that an earlier sync could not send.
+3. Ask the service for the approved edits.
+4. Write the edits into the workspace. Then write each outcome into the edits file.
+5. Export the workspace.
+6. Match the exported records with the base (Section 6.3). A record that an edit changed keeps its `id` and its `created_at`, also when its heading changed.
+7. Check that the export shows each edit. An edit that it does not show gets the result `failed`.
+8. Push a delta or a snapshot. With no change, push nothing.
+9. Write into the edits file which sync carried the edits. Then write the new base and the state file.
+10. Send the results. Remove each result that the service took from the edits file.
+
+A first sync does not ask for edits. `alf sync --all` does these steps for each agent.
+
+**Results.**
+
+| Result | Meaning | What happens next |
+| --- | --- | --- |
+| `applied` | The workspace holds the edit, and a sync carried it. | Nothing. |
+| `needs_review` | The target changed after the edit was made. `alf` wrote nothing. | A person decides in the web app. |
+| `failed` | `alf` cannot write the edit, or the export does not show it. The reason says why. | A person can make a new edit. |
+| `deferred` | The store was busy, or a file changed at that moment. `alf` wrote nothing. | The edit stays approved, and the next sync tries again. The service gets no result. |
+
+Which targets `alf` can change depends on the runtime. See [What each runtime can take](cli-reference.md#what-each-runtime-can-take).
+
+**Errors.** An approved edit never makes a sync fail. When a request fails, `alf` prints a message on stderr and syncs without the edits. They stay approved. `alf` waits at most 30 seconds for each request about edits. A service that does not know these requests is no error: `alf` syncs as before and prints nothing.
+
+One answer of the service has a size limit. When more edits wait, the output has `"more": true`, and the next sync gets the next part.
+
+**The edits file.** `~/.alf/state/{agent_id}.edits.json` has the mode 0600 and holds no text of an edit:
+
+```json
+{
+  "last_checked_at": "2026-12-24T01:26:21.454365830Z",
+  "results": [
+    {
+      "edit_id": "0193f1c2-5d0e-7a40-9c1e-2f6b8d3a1e01",
+      "layer": "memory",
+      "operation": "update",
+      "status": "applied",
+      "target_key": "15649895-9940-5036-8530-ecf254e41f90",
+      "written_hash": "sha256:9846fc3a2338c2982534b6ad4a26955409e4a2ae5555fabb9b15fd62f1b4fbfd",
+      "settled": true,
+      "sync": {
+        "kind": "delta",
+        "sequence": 2,
+        "id": "00000000-0000-4000-8000-000000000002"
+      }
+    }
+  ]
+}
+```
+
+`last_checked_at` is the time of the last answer about edits. `settled` is `false` from the write until a push carries the edit. `results` is empty when the service has all results. When the file is damaged, `alf` starts with an empty one: the edits are still approved, and `alf` finds in the workspace which of them are written.
+
+**After a stop.** `alf` can stop at any point, for example when the host shuts down. No edit is lost, and no edit is written twice:
+
+| `alf` stopped | What is left | The next `alf sync` |
+| --- | --- | --- |
+| After it got the edits, before it wrote one | Nothing | Gets the same edits again. |
+| After it wrote an edit, before the edits file had the outcome | The workspace holds the new text. | Gets the edit again, finds its text in the workspace, and writes nothing. |
+| After the edits file had the outcomes, before the push | The workspace holds the change, and the edits file holds the outcomes. | Pushes the change and sends the results. |
+| After the push, before the edits file named the sync | The cloud holds the change. The base is old. | After a delta: fails with a sequence conflict. Run `alf sync --recover`. The result is `applied`, but it does not name the sync. |
+| After the edits file named the sync, before the new base was written | The same, and the edits file names the sync. | After a delta: fails with a sequence conflict. Run `alf sync --recover`. The result names the sync. |
+| After the new base was written, before the results were sent | The edits file holds the results. | Sends the results first. |
+| After the service took the results, before the edits file was cleared | The service and the edits file hold the results. | Sends the results again. The service ignores the second copy. |
+
+After the push of a snapshot, there is no conflict: the next `alf sync` uploads a snapshot again. The watch loop of `alf mcp serve` does the `--recover` sync itself.
+
+**Head restore.** `alf restore` also gets the approved edits and writes them into the restored workspace, under the same lock. It pushes nothing and sends no results. `warnings` in its output says how many edits the workspace now holds. The next `alf sync` carries them and sends the results. Before the restore replaces the workspace, `alf` forgets each outcome that no sync carried, because the restore can undo the write. A host can have no mapping of the agent, while the restored install has several agents. Then the restore writes no edits, and the next `alf sync` gets them. A point-in-time preview and a dry run ask for no edits.
+
+**The watch loop.** A person can approve an edit while no file changes. So the watch loop of `alf mcp serve` asks for approved edits once in each default sync interval. The interval starts at the last sync or request. When edits wait, it runs one sync. The files that this sync wrote start no second sync. A later write of the agent to the same file does start one. See [Section 4.7 of the MCP manual](alf-mcp-server-user-manual.md#47-approved-edits).
+
 ## 7. State transitions in `sync.rs`
 
 ```mermaid
@@ -148,11 +243,13 @@ flowchart TD
     A[alf sync] --> B{"last_synced_sequence is None?"}
     B -- yes --> FS["First sync: register + upload full snapshot at seq 0"]
     B -- no --> H{base.alf exists?}
-    H -- yes --> D["Delta path: compute + push delta at seq N+1"]
+    H -- yes --> E["Approved edits: send old results, get the edits, write them into the workspace"]
+    E --> X["Export the workspace"]
+    X --> D["Delta path: compute + push delta at seq N+1, then send the results"]
     H -- no --> R{--recover passed?}
     R -- no --> ERR["Bail: 'Local delta base missing.\nRun: alf sync --recover'"]
     R -- yes --> P[Pull cloud snapshot + deltas, write base.alf under ~/.alf/state/]
-    P --> D
+    P --> E
 ```
 
 The decision is sequential. Read `last_synced_sequence` first; that alone decides whether this is a first sync. If not, check `base.alf` on disk to choose between the delta path and the recovery path.
@@ -162,14 +259,14 @@ A short branch table:
 | `last_synced_sequence` | base.alf | Branch |
 | --- | --- | --- |
 | `None` | (any) | First sync. If base.alf happens to exist, it gets overwritten. |
-| `Some(N)` | present | Delta sync at `base_sequence: N`. |
-| `Some(N)` | absent | Bail with `alf sync --recover` message; or, with `--recover`, pull cloud → write base.alf → delta. |
+| `Some(N)` | present | Approved edits, then delta sync at `base_sequence: N`. |
+| `Some(N)` | absent | Bail with `alf sync --recover` message; or, with `--recover`, pull cloud → write base.alf → approved edits → delta. |
 
 > **`Some(0)` is normal.** It is the post-first-sync state, not a fresh state. The `Option` wrapper carries the disambiguation that older code tried (and failed) to encode in `last_synced_at`.
 
 ### Atomic-write invariant
 
-Both `restore` and `sync` write `base.alf` **before** the state file. This means `state.toml` exists ⇒ `base.alf` was written successfully at the moment of the last write. Violations of this invariant can only come from:
+Both `restore` and `sync` write `base.alf` **before** the state file. This means `state.toml` exists ⇒ `base.alf` was written successfully at the moment of the last write. After a push, `sync` writes the edits file before both: it then says which sync carried the approved edits, also after a stop between these writes. Violations of the invariant can only come from:
 
 - (a) running an old CLI that did not persist `base.alf` (the pre-`5511a15` `alf restore` was the dominant such bug);
 - (b) external deletion of `base.alf` after the fact;
@@ -233,6 +330,7 @@ This is the case behind the production failure that motivated this work.
 - Cloud has advanced past our `last_synced_sequence` (e.g. a parallel runtime synced for the same agent).
 - `push_delta` returns 409 with the cloud's latest sequence in a header.
 - The CLI surfaces this; the operator should `alf restore` before retrying.
+- The same error comes after `alf sync` stopped between its push and the write of the new base. No other host is involved then. Run `alf sync --recover`: the workspace already holds the newest state (see the table in [Section 6.4](#64-approved-edits)).
 
 ### E8 — Multiple agents in `~/.alf/state/`
 
@@ -258,11 +356,13 @@ The result is that **upgrading to 0.1.8 does not self-heal.** 0.1.8's credential
 
 ## 9. What `--recover` does (and does not)
 
-`alf sync --recover` does one thing beyond a normal sync: it calls the cloud's `restore` endpoint, merges the snapshot and any deltas, and writes the result to `~/.alf/state/{agent_id}-snapshot.alf`, then takes the normal delta path against that freshly-pulled base. It does **not** touch the workspace.
+`alf sync --recover` does one thing beyond a normal sync: it calls the cloud's `restore` endpoint, merges the snapshot and any deltas, and writes the result to `~/.alf/state/{agent_id}-snapshot.alf`, then takes the normal delta path against that freshly-pulled base. The recovery does **not** touch the workspace.
+
+The recovery comes first, before the approved edits and before the export. An approved edit names a record by its ID in the base, so `alf` needs the base to find the record. The normal steps of a sync follow, and one of them writes the approved edits into the workspace (Section 6.4).
 
 If you need to repopulate the workspace itself from the cloud (e.g. you have a fresh container with an empty `/config/.openclaw/workspace`), use `alf restore`, not `alf sync --recover`.
 
-**`--recover` is effective whether or not a local base already exists** (changed in 0.1.9). When a base is present it is **overwritten** with the cloud-reconstructed base before the delta is computed — so a stale or diverged ("poisoned") local base is repaired against cloud truth. This is the unattended self-heal for case E9: no operator needs to delete the base file first. It is non-destructive — the workspace is untouched and the base is replaced only after a successful cloud fetch.
+**`--recover` is effective whether or not a local base already exists** (changed in 0.1.9). When a base is present it is **overwritten** with the cloud-reconstructed base before the delta is computed — so a stale or diverged ("poisoned") local base is repaired against cloud truth. This is the unattended self-heal for case E9: no operator needs to delete the base file first. It is non-destructive: the recovery changes no file of the workspace, and it replaces the base only after a successful cloud fetch.
 
 The recovery emits a distinct human-readable progress line and includes `"recovered": true` in the JSON output, so suspend logs can distinguish a recovered sync from a regular delta sync.
 
@@ -280,6 +380,8 @@ PIT is a deliberate read-only branch:
 - `~/.alf/state/{id}.toml` and `~/.alf/state/{id}-snapshot.alf` are **not modified**.
 - `last_synced_sequence` continues to point at head, so a subsequent `alf sync` is unaffected and will run against the head base — exactly as if the preview never happened.
 - The live workspace is **not touched either** (since v1.1.0): the merged archive at sequence `N` is materialized into `~/.alf/preview/{agent_id}/seq-N/` (the three newest previews are kept; the JSON result carries `preview_path`). Before v1.1.0 the workspace itself was overwritten — runbooks written against that behavior must read the preview directory instead.
+
+- A preview asks for no approved edits and writes none.
 
 ### Why preview-only
 
@@ -322,6 +424,16 @@ This is **E7**. Another writer advanced the agent's sequence in the cloud.
 1. `alf restore -r <runtime> -w <workspace>`.
 2. `alf sync -r <runtime> -w <workspace>`.
 
+If the last `alf sync` on this host stopped during its upload, and no other host syncs this agent, run `alf sync --recover -r <runtime> -w <workspace>` instead. It keeps the workspace as it is, apart from approved edits.
+
+### Symptom: an approved edit does not arrive
+
+1. Run `alf sync` and read `edits` in its output. Each item in `items` has a `status`, and a `reason` when the edit is not applied.
+2. With no `edits` in the output, the service gave no answer about edits. If stderr has no error about edits, the service is older and does not offer them. The first sync of an agent has no `edits` either.
+3. With `"fetched": 0`, no approved edit waits. Look at the edit in the web app: it can still wait for an approval.
+4. With `deferred`, a store was busy, or a file changed at that moment. Run `alf sync` again.
+5. Run `alf help status`. `edits.last_checked_at` says when the service last answered. `edits.unreported_results` counts the results that the service does not have yet.
+
 ### Symptom: local vault has credentials but the cloud shows 0 credentials
 
 This is **E9**. The vault was added after first sync on a pre-0.1.8 CLI, so it was never uploaded; the local base is poisoned (it contains the vault the cloud lacks), so a plain `alf sync` detects no credential change.
@@ -331,13 +443,13 @@ This is **E9**. The vault was added after first sync on a pre-0.1.8 CLI, so it w
 **On 0.1.9+ — one command, no file deletion:**
 
 1. Connect to the runtime (`fly ssh console -a <app>` or `fly machine exec`).
-2. `alf sync --recover -r openclaw -w /config/.openclaw/workspace`. `--recover` re-pulls the cloud-reconstructed base (overwriting the poisoned local base), then diffs the live vault against cloud truth — every credential surfaces as a `create` and is uploaded as a new delta. Non-destructive; the workspace is untouched.
+2. `alf sync --recover -r openclaw -w /config/.openclaw/workspace`. `--recover` re-pulls the cloud-reconstructed base (overwriting the poisoned local base), then diffs the live vault against cloud truth — every credential surfaces as a `create` and is uploaded as a new delta. Non-destructive: the recovery changes no file of the workspace.
 3. Verify: `alf check` now shows `vault.parity_ok: true`, and the dashboard's Credentials tab shows N items.
 
-An agent running inside the runtime can execute this itself (steps 2–3); only the local base under `~/.alf` is touched.
+An agent running inside the runtime can execute this itself (steps 2–3); the recovery changes only the local base under `~/.alf`.
 
 **On a pre-0.1.9 CLI**, `--recover` no-ops when a base is present, so first delete the poisoned base, then recover: resolve the home base (`$ALF_HOME` if set — the Docker runtime usually sets it to `/config` — else `$HOME`), `rm <base>/.alf/state/<agent-id>-snapshot.alf` (leave `<agent-id>.toml`), then run the `--recover` command above.
 
 ### Symptom: nothing wrong, just want to inspect state
 
-`alf help status --human` lists the tracked agents, their `last_synced_sequence`, `last_synced_at`, and whether the local base is present.
+`alf help status --human` lists the tracked agents, their `last_synced_sequence`, `last_synced_at`, whether the local base is present, and the number of edit results that wait for the next sync.

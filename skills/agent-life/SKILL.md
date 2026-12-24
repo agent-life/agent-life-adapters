@@ -124,7 +124,7 @@ Before the first backup or any sensitive change, list the exact files that would
 
 Output (note that Markdown files outside the core set, like `notes/scratch.md`, are captured too):
 
-    {"ok":true,"dry_run":true,"agent_name":"Atlas","memory_records":47,"files":[{"path":"SOUL.md","size":2048},{"path":"IDENTITY.md","size":1024},{"path":"memory/2026-01-15.md","size":4096},{"path":"notes/scratch.md","size":512}],"excluded_by_alfignore":3,"total_size":102400}
+    {"ok":true,"dry_run":true,"agent_name":"Atlas","memory_records":47,"files":[{"path":"SOUL.md","size":2048},{"path":"IDENTITY.md","size":1024},{"path":"memory/2026-01-15.md","size":4096},{"path":"notes/scratch.md","size":512}],"excluded_by_alfignore":3,"private_memories_left_out":0,"total_size":102400}
 
 **Read the full `files[]` list before the first sync.** Because export walks every Markdown file in the workspace (see *Data and Privacy*), it may include notes, drafts, or anything ending in `.md` that you did not expect. Call out any path outside `SOUL.md`/`IDENTITY.md`/`AGENTS.md`/`USER.md`/`TOOLS.md`/`HEARTBEAT.md`/`BOOTSTRAP.md`/`MEMORY.md`/`memory/` to the user, and get explicit confirmation before any data leaves the machine. Exclude anything unwanted with `.alfignore` and re-run the dry run.
 
@@ -137,11 +137,11 @@ Export creates a local `.alf` archive, then sync uploads it to the cloud:
 
 Export output:
 
-    {"ok":true,"output":"agent-export.alf","agent_name":"Atlas","alf_version":"1.0.0","memory_records":47,"file_size":102400,"excluded_by_alfignore":0}
+    {"ok":true,"output":"agent-export.alf","agent_name":"Atlas","alf_version":"1.0.0","memory_records":47,"file_size":102400,"excluded_by_alfignore":0,"private_memories_left_out":0}
 
 Sync output (first sync — full snapshot):
 
-    {"ok":true,"sequence":0,"delta":false,"changes":null,"snapshot_path":"/home/user/.alf/state/abc-snapshot.alf","no_changes":false}
+    {"ok":true,"sequence":0,"delta":false,"snapshot_path":"/home/user/.alf/state/abc-snapshot.alf","private_memories_left_out":0,"no_changes":false,"recovered":false,"agent":{"runtime_agent":"main","alf_agent_id":"a1b2c3d4-…","source":"sole_enabled"}}
 
 ### Incremental sync
 
@@ -151,9 +151,17 @@ After the first sync, subsequent syncs upload only what changed:
 
 Output:
 
-    {"ok":true,"sequence":5,"delta":true,"changes":{"creates":2,"updates":1,"deletes":0},"snapshot_path":"/home/user/.alf/state/abc-snapshot.alf","no_changes":false}
+    {"ok":true,"sequence":5,"delta":true,"changes":{"creates":2,"updates":1,"deletes":0},"snapshot_path":"/home/user/.alf/state/abc-snapshot.alf","private_memories_left_out":0,"no_changes":false,"recovered":false,"edits":{"fetched":0,"applied":0,"needs_review":0,"failed":0,"deferred":0,"reported":0,"more":false,"items":[]},"agent":{"runtime_agent":"main","alf_agent_id":"a1b2c3d4-…","source":"sole_enabled"}}
 
 The `changes` object also reports `credentials`, `principals`, and `identity` when those layers changed in the delta (each omitted when unchanged), so a vault edit or identity update shows up here too.
+
+`private_memories_left_out` is always 0 on OpenClaw. `edits` is about approved edits, see the next part.
+
+### Approved edits
+
+A person can edit your memory, your identity files or the user profile in the Agent Life web app. After the approval, the next `alf sync` writes the edit into the workspace, uploads the change and reports the result. **You do not have to do anything.** `alf` writes nothing when you changed the same text after the edit was made: a person then decides.
+
+You can see new text after a sync. When `edits.applied` is above 0, read these files again before you use or change them: `MEMORY.md`, the files in `memory/`, `SOUL.md`, `IDENTITY.md`, `AGENTS.md` and `USER.md`. `alf` does not change daily files (`memory/YYYY-MM-DD.md`). `edits.items` names each edit by its ID and gives the reason when it is not applied.
 
 ### Verify the vault reached the cloud (and self-heal)
 
@@ -167,7 +175,7 @@ The `changes` object also reports `credentials`, `principals`, and `identity` wh
         alf sync --recover -r openclaw -w "$ws"           # non-destructive self-heal
     fi
 
-`parity_ok: null` means the comparison wasn't possible (service unreachable, or no agent tracked yet) — not a failure. `alf sync --recover` re-pulls the cloud state and re-derives the delta against it; it never deletes anything and leaves the workspace untouched. Run `alf check` again afterward to confirm `vault.parity_ok` is `true`.
+`parity_ok: null` means the comparison wasn't possible (service unreachable, or no agent tracked yet) — not a failure. `alf sync --recover` re-pulls the cloud state and re-derives the delta against it; it never deletes anything. The recovery changes no file of the workspace. The approved edits come after it, as in each sync. Run `alf check` again afterward to confirm `vault.parity_ok` is `true`.
 
 ### Restore safely
 
@@ -179,7 +187,7 @@ Restoring downloads cloud state into a workspace directory. To avoid overwriting
 
 Output lists the files that would be written, without creating them:
 
-    {"ok":true,"dry_run":true,"agent_id":"a1b2c3d4","sequence":5,"would_write":[{"path":"SOUL.md","size":2048},...],"warnings":[]}
+    {"ok":true,"dry_run":true,"agent_id":"a1b2c3d4","sequence":5,"would_write":[{"path":"SOUL.md","size":2048},...]}
 
 **Option 2: Point-in-time preview** — fetch a specific historical sequence and inspect it without updating local sync state. `~/.alf/state` is not touched, so a later regular `alf sync` is unaffected:
 
@@ -205,7 +213,9 @@ If multiple agents are tracked locally, specify which one:
 
 Output:
 
-    {"ok":true,"agent_id":"a1b2c3d4","agent_name":"Atlas","sequence":5,"runtime":"openclaw","memory_records":47,"workspace":"/home/user/.openclaw/workspace","warnings":[]}
+    {"ok":true,"agent_id":"a1b2c3d4","agent_name":"Atlas","sequence":5,"runtime":"openclaw","memory_records":47,"workspace":"/home/user/.openclaw/workspace","preview":false}
+
+A restore also writes the approved edits that wait for the agent. `warnings` then says how many, and the next `alf sync` uploads them.
 
 ### Import an archive
 
@@ -267,7 +277,7 @@ Check full environment and service status:
 
     alf help status
 
-Output includes `config_exists`, `api_key_set`, `service_reachable`, tracked `agents[]` with `last_synced_sequence`, and `agent_service_status[]` with `online` and `server_latest_sequence`.
+Output includes `config_exists`, `api_key_set`, `service_reachable`, tracked `agents[]` with `last_synced_sequence` and `edits` (results that wait, and the time of the last check for approved edits), and `agent_service_status[]` with `online` and `server_latest_sequence`.
 
 ## Full Reference
 
@@ -333,6 +343,7 @@ The `alf` CLI reads the following local files. Outside these, it does not read u
 - `~/.alf/config.toml` — the CLI's own config (API key, API URL, defaults).
 - `~/.alf/state/{agent_id}.toml` — local sync cursor. Read on every sync, never uploaded.
 - `~/.alf/state/{agent_id}-snapshot.alf` — last snapshot, used to compute deltas. Read on every sync, never uploaded.
+- `~/.alf/state/{agent_id}.edits.json`: the results of approved edits. It holds IDs, hashes and reasons, and no text of an edit. `alf` sends the results to agent-life.ai and then removes them from the file.
 - `~/.alf/vault/<agent_id>/credentials.json` — the encrypted credential vault (per-agent). Read during export; only ciphertext leaves the machine (see *Credential encryption* above).
 - `~/.openclaw/openclaw.json` — read to auto-discover the workspace path for OpenClaw runtimes.
 
@@ -384,5 +395,6 @@ The `ALF_API_KEY` authenticates to your agent-life.ai account. It can only acces
 | `~/.alf/config.toml` | API key, API URL, default runtime and workspace |
 | `~/.alf/state/{agent_id}.toml` | Sync cursor (last sequence, timestamp) |
 | `~/.alf/state/{agent_id}-snapshot.alf` | Last snapshot for delta computation |
+| `~/.alf/state/{agent_id}.edits.json` | Results of approved edits that the service does not have yet |
 | `~/.alf/vault/<agent_id>/credentials.json` | Encrypted credential vault, per agent (ciphertext only; key stays offline) |
 | `<workspace>/.alfignore` | Optional gitignore-style patterns to exclude workspace paths from export |

@@ -431,9 +431,9 @@ exactly like `alf check`.",
     /// notifications while the blocking sync runs, if the client supplied a token.
     #[tool(
         name = "alf_sync",
-        description = "Incrementally sync this agent to the cloud: export the workspace, reconcile \
-memory identities, compute a delta against the last snapshot, and upload it (auto-registering the \
-agent on first sync). Pass recover:true to re-derive against cloud truth when the local base is \
+        description = "Incrementally sync this agent to the cloud: write the edits that a person \
+approved into the workspace, export the workspace, reconcile memory identities, compute a delta \
+against the last snapshot, and upload it (auto-registering the agent on first sync). Pass recover:true to re-derive against cloud truth when the local base is \
 missing or diverged. Safe and idempotent.",
         output_schema = tool_output_schema::<sync::SyncResult>(SuccessOk::ConstTrue)
     )]

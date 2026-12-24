@@ -24,6 +24,8 @@
 #   lifecycle-generic tests/lifecycle/driver.py --framework generic (needs: docker, python3)
 #                  └ the MCP-driven CI tier (WP-M4): the toy generic runtime, every
 #                    alf op over a `docker exec -i … alf mcp serve` stdio session.
+#                    Z18: approved edits in the watch loop, against a mock service in
+#                    the container (its image has python3).
 #   lifecycle-llm  tests/lifecycle/driver.py --llm proxy --backend real  (needs: docker,
 #                  python3 + requests, adapters/.env, $ALF_SERVICE_REPO e2e crate)
 #                  └ mints a runtime key, drives real LLM turns, asserts the ⊙

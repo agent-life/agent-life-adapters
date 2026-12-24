@@ -1,7 +1,7 @@
-# Lifecycle harness (`tests/lifecycle/`) — real-install Z1–Z17 driver
+# Lifecycle harness (`tests/lifecycle/`) — real-install Z1–Z18 driver
 
 The WP2 test foundation: ONE harness that runs the multi-agent release's
-Z1–Z17 lifecycle against a **real framework install** (official installer,
+Z1–Z18 lifecycle against a **real framework install** (official installer,
 hardened version pin) in Docker, with the **locally built alf-under-test**
 injected, four-valued checks (PASS / FAIL / SKIP / **XFAIL**), backend
 inspection lanes (⊙), and an `--interactive` mode that supersedes the retired
@@ -28,6 +28,7 @@ Exit codes: `0` green (XFAILs allowed) · `1` FAIL · `2` preflight/infra ·
 | Tier | Command | What runs |
 |---|---|---|
 | **CI** (no secrets) | `--llm none --backend none --ci --stages Z1-Z3,Z13` | seeded real store, alf check, Z13′ determinism double-export. This is `.github/workflows/lifecycle-nollm.yml` and `./test.sh lifecycle`. |
+| CI, generic (no secrets) | `--framework generic --llm none --backend none --ci --stages Z1-Z3,Z13,Z18` | the MCP-driven toy runtime, and Z18: an approved edit in the watch loop, against a mock service in the container. This is `./test.sh lifecycle-generic`. |
 | seeded / real | `--llm none --backend real --no-pause` | + Z4 first sync, ⊙ lanes, teardown ladder, the XFAIL |
 | LLM / real | `--llm proxy --backend real --no-pause` | + 4 real LLM turns through the proxy (`./test.sh lifecycle-llm`) |
 | interactive | any of the above + `--interactive` | pause + config/alf-home diffs + ⊙ rendering per stage; `q` aborts keeping the container |
@@ -118,6 +119,16 @@ S(vault)=Z6/Z11, S(multi-agent)=Z8–Z10, S(restore)=Z12, S(idle)=Z13.
 All 13 slots are registered; Z5–Z12 render as SKIP naming the owning WP
 (WP3: Z5–Z7, Z12 · WP4: Z8–Z11) so planned work is never invisible.
 
+**Z18** runs only with `--framework generic --backend none`. It tests approved edits with no cloud,
+no secrets and no LLM. The service is a mock, `alflab/mock_service.py`, which runs inside the
+container. So the image `frameworks/generic/Dockerfile` has `python3`; no other image needs it for
+this stage. Z18 starts `alf mcp serve` with a sync interval of 1 second and checks:
+
+1. With no approved edit, the loop asks the service and does not sync.
+2. An approved edit starts exactly one sync. The live file and the delta hold the new text, and the
+   service gets one result, which names the delta.
+3. A later write of the agent to the same file starts one more sync.
+
 ### The pilot XFAIL (by design)
 
 v1.0.0's zeroclaw adapter does not read the real `brain.db` (wrong DB
@@ -156,7 +167,7 @@ test_scenario_drift.py      python3 -m unittest discover -s tests/lifecycle -p '
 
 Framework status: **zeroclaw** = the pilot (full Z1–Z4+Z13). **openclaw** =
 Z1/Z2 seeding only, alf stages SKIP→WP4. **hermes** = stubs→WP5 (SessionDB
-seeder skeleton). **generic** = the WP-M4 MCP-driven toy runtime (Z1–Z3,Z13,
+seeder skeleton). **generic** = the WP-M4 MCP-driven toy runtime (Z1–Z3,Z13,Z18,
 `--llm none --backend none`). **hermes-mcp** = the WP-M4 MCP LLM release gate —
 Hermes as an MCP *host*, the agent drives sync/vault via `mcp_alf_*` tools (the
 Z15 gate, `--llm proxy --backend real`, run once; see the handoff). New

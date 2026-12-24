@@ -63,8 +63,8 @@ This way a new agent is never synced by surprise.
 
 For each agent you've enabled, ALF backs up:
 
-- That agent's **memory** — everything ZeroClaw shows under `zeroclaw memory list` for that agent: durable facts, episodic logs, saved procedures, and conversation history.
-- Any files in that agent's **workspace folder**. In current ZeroClaw, agents keep everything in memory, so this folder is typically empty — but ALF captures whatever is there.
+- That agent's **memory** — everything ZeroClaw shows under `zeroclaw memory list` for that agent: durable facts, episodic logs, saved procedures, and conversation history. A memory that ZeroClaw keeps for one person (a private memory) is not in the backup: it stays on the host.
+- The files `SOUL.md`, `IDENTITY.md`, `AGENTS.md`, `USER.md`, `TOOLS.md`, `HEARTBEAT.md` and `MEMORY.md` in that agent's **workspace folder** (`agents/<alias>/workspace`). A restore replaces them.
 
 Each agent's backup contains **only that agent's data**. Even though ZeroClaw keeps all agents' memory in one shared database, ALF separates it cleanly by agent, so backing up one agent never mixes in another's memory.
 

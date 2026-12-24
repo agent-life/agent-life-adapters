@@ -2,6 +2,26 @@
 
 ### Added
 
+- **`alf sync` applies approved edits.** A person can edit the memory of an agent in the web app.
+  `alf sync` gets each approved edit and writes it into the live workspace. The same sync uploads
+  the change and reports the result. An edit can change, delete or add a memory, and it can change
+  a text of the identity or the user profile. When the agent changed the same text after the edit
+  was made, `alf` writes nothing, and a person decides. This works on `openclaw`, `zeroclaw`,
+  `hermes` and `generic`. `docs/cli-reference.md` says what each runtime can take. With an older
+  service, `alf sync` works as before.
+- **`alf restore` applies approved edits too.** A head restore writes them into the restored
+  workspace, and the next `alf sync` uploads them. A point-in-time preview does not.
+- **The watch loop of `alf mcp serve` asks for approved edits.** It asks once in each default sync
+  interval, also when no file changes. When edits wait, it runs one sync.
+- **`edits` in the output.** `alf sync`, `alf sync --all` and the MCP tool `alf_sync` say what they
+  did with each approved edit. `alf help status` and `alf_status` give the results that wait and
+  the time of the last check. The new file `~/.alf/state/{agent_id}.edits.json` holds the results
+  until the service has them. It holds no text of an edit.
+- **Two optional fields in `.alf-map.json`.** `create_target` marks the source that takes new
+  records. `sqlite.embedding_column` names the column that an edit of a row sets to NULL. A map
+  without them works as before.
+- **`alf-core`: the module `curation` and the method `Adapter::apply_edits`.** The method has a
+  default, so an adapter without it still builds. It then refuses each edit.
 - **The files of each ZeroClaw agent are in its backup.** `alf` now reads `SOUL.md`,
   `IDENTITY.md`, `AGENTS.md`, `USER.md`, `TOOLS.md`, `HEARTBEAT.md` and `MEMORY.md` in
   `agents/<alias>/workspace`, or in the folder of `[agents.<alias>.workspace] path`. A restore
@@ -9,6 +29,13 @@
 
 ### Changed
 
+- **A restore replaces the files in the folder of a ZeroClaw agent.** These are the files of
+  `agents/<alias>/workspace` that the backup now holds. ZeroClaw writes its own templates there
+  before a restore can bring the files back. A restore does not replace the files of the install
+  folder, which all agents share.
+- **`alf sync --recover` rebuilds the local base before the export.** The approved edits need the
+  base. The recovery itself still changes no file of the workspace.
+- **`alf purge` also deletes the file with the results of approved edits.**
 - **A delta no longer carries the text of a deleted memory.** The service needs only its ID.
 - **Hermes `MEMORY.md` splits into entries as Hermes reads them.** An entry ends only at a `§`
   on a line of its own. Before, `alf` also split at a `§` inside a line, so it could store one
@@ -18,16 +45,35 @@
 
 ### Fixed
 
+- **The watch loop no longer syncs OpenClaw without end.** Each sync opened a lock file inside the
+  watched workspace, and this started the next sync. The loop does not watch this file now.
 - **Private ZeroClaw memories stay on the host.** ZeroClaw 0.9.1 can keep a memory for one person.
   `alf` exported it without its owner, so a restore made it a shared memory. Now the backup leaves
   it out, and `private_memories_left_out` in the output of `alf sync` and `alf export` says how
-  many. A restore no longer deletes the private memories of the host. Older snapshots and deltas in
-  the service still hold the ones that an older `alf` uploaded.
+  many. A restore no longer deletes the private memories of the host. The next `alf sync` deletes
+  them from the current state in the cloud. Older snapshots and deltas there still hold the ones
+  that an older `alf` uploaded. To remove them:
+
+  1. Install this version on each host that syncs the agent, and restart each `alf mcp serve`. An
+     older `alf` uploads the private memories again.
+  2. Run `alf purge` for the agent.
+  3. Run `alf sync` for the agent.
+
+  `alf purge` also deletes the older history of the agent and its approved edits that wait. **Do
+  not use it for a hosted agent: it destroys the runtime of the agent.**
 - **A restore no longer adds a WAL file to a ZeroClaw database that the host already has.** SQLite
   wrote the pages of this file into the database.
 - **ZeroClaw memory with no `[memory]` section.** `alf` now exports the `brain.db` memory of a
   ZeroClaw install whose `config.toml` has no `[memory]` section. ZeroClaw uses SQLite in that
   case, and its bare install writes no such section. Before, the export held no memory records.
+
+### Documentation
+
+- `docs/how_alf_syncs.md` has the new Section 6.4 on approved edits: the steps of a sync, the file
+  with the results, and what the next sync does after a stop. Section 6 now says that each snapshot
+  after the first gets a sequence of its own.
+- `docs/cli-reference.md`, `docs/alf-mcp-server-user-manual.md` and `skills/agent-life/SKILL.md`
+  describe `edits`, `private_memories_left_out` and what each runtime can take.
 
 ## [1.2.0] - 2026-12-21
 

@@ -1314,7 +1314,7 @@ fn execute_delta(
     // delta format can't carry. If any tracked file — or the include list / sync
     // log — changed vs the base snapshot, upload a full snapshot instead of a
     // delta. The service treats this as a clean, non-destructive rollover (new
-    // base at the current sequence; prior deltas retained for point-in-time).
+    // base at the next sequence; prior deltas retained for point-in-time).
     if tracked_files_changed(runtime, &mut prev_reader, &mut curr_reader)? {
         progress.emit("  Tracked workspace files changed — uploading full snapshot...");
         fault_before_upload();

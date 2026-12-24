@@ -7,6 +7,7 @@ mod api_client;
 mod commands;
 mod config;
 mod context;
+mod curation;
 mod discovery;
 mod errors;
 mod fs_private;
@@ -177,8 +178,9 @@ enum Command {
         (~/.alf/state/{agent_id}-snapshot.alf). Use 'alf restore' to download later.\n\n\
         --recover: when the state file says we have synced before but the local base snapshot \
         is missing (e.g. an old CLI populated state without writing the base), pull the cloud \
-        snapshot+deltas to repair the base, then take the normal delta path. Does not touch \
-        the workspace.\n\n\
+        snapshot+deltas to repair the base, then take the normal delta path. The \
+        recovery does not touch the workspace; the approved edits come after it, as in each \
+        sync.\n\n\
         --force-first-sync: required when the cloud already has an agent with this ID but no \
         local state exists; uploads the current workspace as a fresh snapshot, overwriting \
         cloud history. See docs/how_alf_syncs.md (case E3) before using this.\n\n\

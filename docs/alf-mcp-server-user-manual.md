@@ -1,7 +1,7 @@
 # ALF MCP Server — User Manual
 
 **Audience:** humans operating the server, and agents (LLMs) driving it over MCP.
-**Status:** this is the behavioral contract of record for the v1.1 MCP train. Where the implementation and this manual disagree, the implementation is wrong — file it as a bug. Sections marked *(v1.1)* describe contracts introduced or tightened in this release.
+**Status:** this is the behavioral contract of record for the v1.1 MCP train. Where the implementation and this manual disagree, the implementation is wrong — file it as a bug. Sections marked *(v1.1)* or *(v1.3)* describe contracts introduced or tightened in that release.
 
 Companion documents: [cli-reference.md](cli-reference.md) (full CLI surface), [how_alf_syncs.md](how_alf_syncs.md) (the sync data model and recovery cases). This manual does not duplicate the sync model internals; it defines what the MCP server does.
 
@@ -16,7 +16,7 @@ One server process serves **one pinned context**: a runtime (`openclaw`, `zerocl
 Two things run inside the process:
 
 1. **The tool surface** — 13 tools over MCP stdio (section 3).
-2. **The watch loop** — a background, token-free auto-sync loop that watches the workspace and syncs changes on a schedule (section 4). It runs only when an API key is configured.
+2. **The watch loop** — a background, token-free auto-sync loop that watches the workspace, asks the service for approved edits, and syncs changes on a schedule (section 4). It runs only when an API key is configured.
 
 **The stdout invariant.** stdout *is* the MCP transport. The server writes nothing but protocol JSON-RPC to stdout — all logs and diagnostics go to stderr. Any non-protocol byte on stdout is a bug of the highest severity.
 
@@ -27,6 +27,7 @@ Two things run inside the process:
 | `~/.alf/config.toml` | Service URL, API key, `[[agents]]` mapping rows maintained by discovery |
 | `~/.alf/state/{agent_id}.toml` | Sync cursor: `last_synced_sequence`, `last_synced_at` |
 | `~/.alf/state/{agent_id}-snapshot.alf` | The local delta base (cloud-reconstructed snapshot) |
+| `~/.alf/state/{agent_id}.edits.json` | Results of approved edits that the service does not have yet, and the time of the last check *(v1.3)* |
 | `~/.alf/state/{agent_id}.lock` | Per-agent advisory lock (section 6) |
 | `~/.alf/preview/{agent_id}/seq-{N}/` | Point-in-time restore previews *(v1.1)* |
 | `~/.alf/vault-keys/{agent_id}.key` | Auto-generated vault key (generic runtime), mode 0600 |
@@ -87,11 +88,12 @@ Call `alf_status` first in every session. Once configured, the watch loop syncs 
 
 **Parameters.** None.
 
-**Result.** `{config_path, config_exists, api_key_set, state_dir, state_dir_exists, service_reachable, agents: [{agent_id, last_synced_sequence, last_synced_at, snapshot_exists}], agent_service_status: [{agent_id, online, name, server_latest_sequence, error}], watch: {...}}`. The `watch` stanza is described in section 4.6.
+**Result.** `{config_path, config_exists, api_key_set, state_dir, state_dir_exists, service_reachable, agents: [{agent_id, last_synced_sequence, last_synced_at, snapshot_exists, edits: {unreported_results, last_checked_at}}], agent_service_status: [{agent_id, online, name, server_latest_sequence, error}], watch: {...}}`. The `watch` stanza is described in section 4.6.
 
 **Behavior notes.**
 - Service probes use a **5-second** per-probe timeout *(v1.1)*; a hung backend yields `online: false` per agent instead of blocking the tool for minutes.
 - When the watch loop is not running, `watch.active` is `false` and `watch.inactive_reason` says why (e.g. `"no API key configured — ..."`) *(v1.1)*.
+- `edits` is the state of the approved edits on this host *(v1.3)*. `unreported_results` counts the results that the service does not have yet; the next sync sends them. `last_checked_at` is the time when the service last answered a request for approved edits. A sync and the watch loop send this request. It is `null` when the service never answered one, for example an older service.
 
 **Failures.** Config unreadable → uncoded error with hint.
 
@@ -109,12 +111,16 @@ Call `alf_status` first in every session. Once configured, the watch loop syncs 
 
 ### 3.3 `alf_sync`
 
-**Purpose.** Incremental sync: export the workspace → reconcile memory identities → compute a delta against the local base → upload (auto-registering the agent on first sync). Safe and idempotent. A clean manual sync **clears a parked watch loop**.
+**Purpose.** Incremental sync: get the approved edits and write them into the workspace *(v1.3)* → export the workspace → reconcile memory identities → compute a delta against the local base → upload (auto-registering the agent on first sync). Safe and idempotent. A clean manual sync **clears a parked watch loop**.
 
 **Parameters.**
-- `recover` (bool, default `false`) — re-pull the cloud-reconstructed base and re-derive the delta against cloud truth. The self-heal for a missing or diverged local base (recovery cases E4/E9).
+- `recover` (bool, default `false`) — re-pull the cloud-reconstructed base and re-derive the delta against cloud truth. The self-heal for a missing or diverged local base (recovery cases E4/E9). The approved edits come after the recovery.
 
-**Result.** `{ok, sequence, delta, changes?: {creates, updates, deletes, credentials?, principals?, identity?}, snapshot_path, no_changes, recovered, agent: {runtime_agent, alf_agent_id, source}}`.
+**Result.** `{ok, sequence, delta, changes?: {creates, updates, deletes, credentials?, principals?, identity?}, snapshot_path, private_memories_left_out, no_changes, recovered, edits?: {fetched, applied, needs_review, failed, deferred, reported, more, items: [{edit_id, status, target_key?, reason?}]}, agent: {runtime_agent, alf_agent_id, source}}`.
+
+- `edits` says what the sync did with the approved edits *(v1.3)*. `status` is `applied`, `needs_review`, `failed` or `deferred`. `edits` is absent in the first sync, and when the service gave no answer about edits. An edit that is not applied is no tool error: `ok` stays `true`. With `more: true`, more edits wait: call `alf_sync` again, or let the watch loop do it. The meaning of each field, and what each runtime can take, is in `alf_docs topic="sync"` ([cli-reference.md](cli-reference.md#approved-edits)).
+- `private_memories_left_out` counts the ZeroClaw memories that belong to one person and stay on the host *(v1.3)*. It is 0 for other runtimes.
+- **After a sync with `applied` above 0, files or memories of the workspace have new text.** Read them again before you use or change them.
 
 **Progress.** Emits MCP progress notifications while running, if the client supplied a progress token.
 
@@ -128,7 +134,7 @@ Call `alf_status` first in every session. Once configured, the watch loop syncs 
 
 | Mode | Invocation | Writes |
 |---|---|---|
-| **Head restore** | no `at_sequence`, no `dry_run` | The live workspace AND `~/.alf/state` (cursor + base). Pauses the watch loop for the duration. |
+| **Head restore** | no `at_sequence`, no `dry_run` | The live workspace AND `~/.alf/state` (cursor + base). Pauses the watch loop for the duration. Then writes the approved edits into the workspace *(v1.3)*. |
 | **Point-in-time preview** *(v1.1)* | `at_sequence: N` | ONLY `~/.alf/preview/{agent_id}/seq-{N}/`. The live workspace and `~/.alf/state` are **never touched**; a later `alf_sync` is unaffected; the watch loop cannot pick anything up. |
 | **Dry run** | `dry_run: true` | Nothing. Returns the `would_write` file list. |
 
@@ -138,6 +144,8 @@ Call `alf_status` first in every session. Once configured, the watch loop syncs 
 - `mode` (`"total"` (default) | `"merge"`) — memory restore mode for runtimes with a mutable per-agent store. Previews force `total`; passing `merge` with `at_sequence` succeeds with a warning.
 
 **Result.** `{ok, dry_run, preview, agent_id, sequence, at_sequence?, agent_name?, runtime?, memory_records?, workspace?, preview_path?, would_write?, warnings}`. For previews, `preview_path` names the preview directory (kept for the 3 most recent sequences per agent; older previews are pruned).
+
+**Approved edits *(v1.3)*.** A head restore gets the approved edits and writes them into the restored workspace. It does not upload them. `warnings` says how many there are, and the next sync carries them and reports the results. A preview and a dry run ask for no edits.
 
 **Progress.** Same progress-token behavior as `alf_sync`.
 
@@ -159,7 +167,9 @@ newest per agent, expire after 24 h, and `alf purge` removes them all.
 
 **Parameters.** None.
 
-**Result.** `{ok, dry_run: true, agent_name, memory_records, files: [{path, size}], excluded_by_alfignore, total_size, warnings}`.
+**Result.** `{ok, dry_run: true, agent_name, memory_records, files: [{path, size}], excluded_by_alfignore, private_memories_left_out, total_size, warnings?}`.
+
+**Behavior notes *(v1.3)*.** `private_memories_left_out` counts the ZeroClaw memories that belong to one person: an export and a sync leave them out. A database that can hold such memories is not in `files`, and a warning names it. The tool asks for no approved edits, so the preview is the workspace as it is now.
 
 ### 3.6 `alf_track`
 
@@ -261,8 +271,8 @@ Tracked files sync as **RAW BYTES** — no memory-record parsing — and any cha
 **Purpose.** Steer the background auto-sync loop: cadences and pause/resume.
 
 **Parameters.** All optional — only what you pass changes. Intervals are `<n><unit>` strings (unit `s|m|h|d`, e.g. `90s`, `15m`, `1h30m`); a bare number is rejected.
-- `default_interval` — delta-channel cadence. Clamped to 1 min – 24 h (a clamp is reported in `notes`).
-- `per_source` (map of source id → interval) — per-source overrides. **Unknown ids are rejected** with the list of valid ids *(v1.1)*; ids come from the `alf_status` watch stanza. Naming the tracked-files channel here is rejected — set `tracked_files_interval` instead *(v1.1)*.
+- `default_interval` — delta-channel cadence, and how often the loop asks for approved edits (section 4.7). Clamped to 1 min – 24 h (a clamp is reported in `notes`).
+- `per_source` (map of source id → interval) — per-source overrides. **Unknown ids are rejected** with the list of valid ids *(v1.1)*; ids come from the `alf_status` watch stanza. Naming the tracked-files channel here is rejected — set `tracked_files_interval` instead *(v1.1)*. It has no effect on the requests for approved edits *(v1.3)*.
 - `tracked_files_interval` — the full-snapshot rollover cadence. Clamped to 15 min – 24 h.
 - `pause` (bool) — pause or resume auto-sync. **Resuming also clears a park.**
 
@@ -288,7 +298,7 @@ The watch loop is the token-free auto-sync engine: it watches the pinned workspa
 | Ceiling | 24 h | Maximum for any interval |
 | Never-quiesce warning | 24 h | A file churning continuously for 24 h is surfaced (`never_quiesced_warning`), never synced torn |
 
-A sync tick fires when: at least one source is dirty AND every dirty source is quiesced AND at least one dirty source has cooled past its interval AND **no dirty tracked source is still inside its floor** *(v1.1 — a hot delta source can no longer drag a tracked file into a premature full-snapshot rollover)*. Dirty-but-not-due delta sources ride along for free (they carry no rollover cost). One sync covers the whole workspace; single-flight (never two at once).
+A sync tick fires when: at least one source is dirty AND every dirty source is quiesced AND at least one dirty source has cooled past its interval AND **no dirty tracked source is still inside its floor** *(v1.1 — a hot delta source can no longer drag a tracked file into a premature full-snapshot rollover)*. Dirty-but-not-due delta sources ride along for free (they carry no rollover cost). One sync covers the whole workspace; single-flight (never two at once). Approved edits can also start a sync, with no dirty source (section 4.7).
 
 ### 4.2 Failure handling: backoff, recovery, parks
 
@@ -336,6 +346,18 @@ The loop (and the CLI seams under it) write state atomically: the sync cursor, t
 `{active, paused, parked?: {code, message, hint?}, backoff_retry_in_secs?, inactive_reason?, notify_backend?: "active"|"rescan_only", notify_error?: {code, message}, registrations?: [{target, requested_mode, active, retry_in_secs?, last_error?: {code, message}}], polling?: {degraded_sources: [{source, code, message}]}, sources: [{source, interval_secs, tracked, dirty, dirty_count, last_fire_secs_ago?, never_quiesced_warning}]}`.
 
 `active` is true only when the loop is running, not paused, and not parked. `inactive_reason` is present when the loop never started *(v1.1)*. An inactive registration or `rescan_only` backend remains safe through bounded polling, but is a visible operator warning; an entry in `polling.degraded_sources` means the latest fingerprint was incomplete and was not accepted as clean.
+
+### 4.7 Approved edits
+
+*(v1.3)* A person can approve an edit while no file changes. So the loop also asks the service.
+
+- **One request in each default sync interval.** The interval starts at the last sync or request, because each sync asks too. The default is 15 minutes. `alf_watch_set {default_interval}` or `watch.default_interval` of the generic map changes it. `per_source` has no effect: the service is not a source, so it is not in the `sources` list of the watch stanza.
+- **Edits wait:** the loop runs one sync, which writes the edits, uploads the change and reports the results. The rules of section 4.1 still hold: each dirty source must be quiet, and a dirty tracked file must be past its interval.
+- **No edits wait:** the loop runs no sync. `last_checked_at` in `alf_status` gets the time of the answer.
+- **The request fails:** the loop prints a message on stderr and asks again after the interval. A failed request does not park the loop and starts no backoff. The request does not hold up the loop.
+- **More edits wait** than one answer can hold (`more`): the next sync comes after 60 seconds, when the service took the results of this one.
+- **The writes of the edits start no second sync.** A later write of the agent to the same file does start one.
+- A paused or parked loop asks for nothing, and a loop in backoff waits. The catch-up sync at the start gets the edits.
 
 ---
 
@@ -406,6 +428,8 @@ Three lock levels; agents only ever observe the outcomes described here.
 | `watch.parked.code` | Auto-sync stopped on an error | Section 4.2 table; usually one manual `alf_sync` after fixing the cause |
 | `agents: []` | Nothing discovered/tracked | `alf_check` to discover, or verify `-w` |
 | An agent's `online: false` with `error` | Backend unreachable for that probe | Transient → retry; persistent → check service status / key |
+| `edits.unreported_results` above 0 on an agent | The service does not have these results yet | Nothing: the next sync sends them |
+| `edits.last_checked_at: null` after the second sync | The service gave no answer about approved edits: it is older, or the request failed (the first sync does not ask) | Read the stderr of the server; an older service needs no action |
 | `never_quiesced_warning: true` on a source | A file churns nonstop; it is never captured torn | Exclude it (`.alfignore`) or stop the churn |
 | Tool error `agent_busy` | Another sync/restore in flight | Retry in a few seconds |
 | Tool error `vault_migration_blocked` | Legacy pre-multi-agent vault present | Run `alf_check`, then the migration ceremony via `alf_docs("vault")` |

@@ -4,7 +4,7 @@
 # runtime is any MCP-capable host, and its agent is described by a committed
 # `.alf-map.json` (the WP-M1 toy fixture, seeded host-side by the kit). So this
 # image is just the debian base + the small tools the harness reads with
-# (sqlite3/tree). The alf-under-test is bind-mounted at run time, and the MCP
+# (sqlite3/tree) and python3 for the mock service of Z18. The alf-under-test is bind-mounted at run time, and the MCP
 # server (`alf mcp serve`) runs inside via a persistent `docker exec -i` session.
 #
 # Invariants (D6): NO alf, NO secrets, NO framework binary in any layer — the
@@ -18,7 +18,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates sqlite3 tree \
+        ca-certificates python3 sqlite3 tree \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -s /bin/bash agent

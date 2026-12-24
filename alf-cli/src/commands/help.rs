@@ -145,6 +145,7 @@ pub(crate) fn status_json() -> Result<StatusJson> {
                 last_synced_sequence: a.last_synced_sequence,
                 last_synced_at: a.last_synced_at,
                 snapshot_exists: a.snapshot_exists,
+                edits: crate::curation::status(a.agent_id),
             })
             .collect(),
         agent_service_status,
@@ -183,6 +184,13 @@ fn print_status() -> Result<()> {
                 a.last_synced_at.as_deref().unwrap_or("(never)"),
                 if a.snapshot_exists { "yes" } else { "no" }
             );
+            let edits = crate::curation::status(a.agent_id);
+            if edits.unreported_results > 0 {
+                println!(
+                    "    {} edit result(s) not reported yet: the next sync sends them",
+                    edits.unreported_results
+                );
+            }
         }
     }
 
@@ -277,6 +285,10 @@ fn print_files() -> Result<()> {
     );
     println!(
         "  {}/state/{{agent-id}}-snapshot.alf   Last exported snapshot (delta base)",
+        status.config_dir.display()
+    );
+    println!(
+        "  {}/state/{{agent-id}}.edits.json   Results of approved edits that the service has not taken",
         status.config_dir.display()
     );
     println!(

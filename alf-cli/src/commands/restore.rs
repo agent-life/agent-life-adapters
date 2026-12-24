@@ -781,6 +781,7 @@ fn perform_restore(
     if let Some(marker) = &restore_marker {
         save_restore_inflight(marker)?;
         fault_after_restore_importing();
+        crate::curation::forget_outcomes_before_restore(agent_id)?;
     }
 
     let mut import_report = adapt.import_with_options(&temp_alf, &target_dir, import_options)?;
@@ -812,6 +813,41 @@ fn perform_restore(
     // on disk indefinitely waiting for two more previews to push it out.
     prune_previews(agent_id, 3);
     Ok((import_report, latest_sequence, target_dir))
+}
+
+/// After a head restore, under the same agent lock: write the approved edits into
+/// the restored workspace. The restore pushes nothing; the next sync carries the
+/// change and reports the results. An error here does not fail the restore.
+fn apply_approved_edits(
+    target: &RestoreTarget,
+    runtime: &str,
+    report: &mut ImportReport,
+    progress: Progress,
+) {
+    let Some(binding) = selector::binding_after_restore(
+        &target.config,
+        target.adapt.as_ref(),
+        runtime,
+        &target.workspace,
+        target.agent_id,
+    ) else {
+        progress.emit("  The next sync gets the approved edits of this agent.");
+        return;
+    };
+    match crate::curation::apply_after_restore(
+        &target.client,
+        target.adapt.as_ref(),
+        &binding,
+        target.agent_id,
+        progress,
+    ) {
+        Ok(0) => {}
+        Ok(n) => report.warnings.push(format!(
+            "The workspace also holds {n} approved edit(s) from after the restored sequence. \
+             The next alf sync uploads and reports them."
+        )),
+        Err(e) => progress.emit(&format!("  ! Could not apply the approved edits: {e:#}")),
+    }
 }
 
 /// Assemble the JSON `RestoreResult` from a completed restore. Shared by the CLI
@@ -942,7 +978,7 @@ pub(crate) fn run_for_mcp(
         .into());
     }
 
-    let (report, latest_sequence, written_to) = perform_restore(
+    let (mut report, latest_sequence, written_to) = perform_restore(
         &target.client,
         target.agent_id,
         &target.workspace,
@@ -954,6 +990,9 @@ pub(crate) fn run_for_mcp(
         with_credentials,
         progress,
     )?;
+    if at_sequence.is_none() {
+        apply_approved_edits(&target, runtime, &mut report, progress);
+    }
     Ok(build_restore_result(
         target.agent_id,
         runtime,
@@ -1043,7 +1082,7 @@ pub fn run(
         ));
     }
 
-    let (import_report, latest_sequence, written_to) = perform_restore(
+    let (mut import_report, latest_sequence, written_to) = perform_restore(
         &target.client,
         agent_id,
         workspace,
@@ -1055,6 +1094,9 @@ pub fn run(
         with_credentials,
         Progress::stderr(),
     )?;
+    if !preview {
+        apply_approved_edits(&target, runtime, &mut import_report, Progress::stderr());
+    }
 
     if human {
         println!();

@@ -143,6 +143,41 @@ pub fn resolve_for_cloud_op(
     Ok(sole_enabled_row(config, runtime)?.alf_agent_id)
 }
 
+/// The binding of an agent in the workspace that a head restore just wrote.
+/// `None`: the agent has no mapping row, and the restored install holds more
+/// than one agent.
+pub fn binding_after_restore(
+    config: &Config,
+    adapter: &dyn Adapter,
+    runtime: &str,
+    workspace: &Path,
+    alf_agent_id: Uuid,
+) -> Option<AgentBinding> {
+    let rows = config.agents_for_runtime(runtime);
+    let mut binding = match rows.iter().find(|r| r.alf_agent_id == alf_agent_id) {
+        Some(row) => {
+            to_selected(
+                row,
+                adapter,
+                runtime,
+                workspace,
+                SelectorSource::SoleEnabled,
+            )
+            .binding
+        }
+        None => {
+            let mut found = adapter.discover_agents(workspace).ok()?;
+            found.retain(|b| b.default_enabled);
+            match found.len() {
+                1 => found.remove(0),
+                _ => return None,
+            }
+        }
+    };
+    binding.workspace = workspace.to_path_buf();
+    Some(binding)
+}
+
 /// Strict vault scope resolution (WP1, no lazy init — no workspace context).
 ///
 /// Vault and key default paths depend on the agent scope, so commands that

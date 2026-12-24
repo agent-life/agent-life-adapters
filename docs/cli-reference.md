@@ -315,7 +315,17 @@ Export an agent's complete state from a framework workspace to an `.alf` archive
 
 **Private memories stay on the host.** ZeroClaw 0.9.1 can keep a memory for one person: a row of `brain.db` with a `principal_id`. `alf export` and `alf sync` leave these rows out. `private_memories_left_out` says how many. It is always present, and it is 0 for other runtimes. alf also leaves out the raw copy of a database that can hold such rows, and a warning names the file. The other memories of the database are in the backup as records. `alf restore` and `alf import` do not change the private rows of the host.
 
-Snapshots and deltas that an alf before this version uploaded can hold private memories, with no owner. The next `alf sync` deletes them from the current state. The stored snapshots and deltas keep them. A restore from such an old state onto a new host makes them shared memories.
+Snapshots and deltas that an alf before this version uploaded can hold private memories, with no owner. The next `alf sync` deletes them from the current state. The stored snapshots and deltas keep them, and the members of your account can read them in the history. A restore from such an old state onto a new host makes them shared memories.
+
+#### Remove old private memories from the cloud
+
+Do this only when the older syncs of an agent can hold private memories:
+
+1. Install alf 1.3.0 or later on each host that syncs the agent. Restart each `alf mcp serve`. An older alf uploads the private memories again.
+2. Run `alf purge -r zeroclaw --agent <alias-or-id>`.
+3. Run `alf sync -r zeroclaw --agent <alias-or-id>`. It uploads a new snapshot without the private memories.
+
+`alf purge` also deletes the older history of the agent and its approved edits that wait. You cannot get them back, also not with `--at-sequence`. **Do not do this for a hosted agent: the purge destroys its runtime.**
 
 **The files of each agent are in its backup.** These are `SOUL.md`, `IDENTITY.md`, `AGENTS.md`, `USER.md`, `TOOLS.md`, `HEARTBEAT.md` and `MEMORY.md` in `agents/<alias>/workspace`, or in the folder of `[agents.<alias>.workspace] path`. The sections of `MEMORY.md` are memory records. A restore replaces these files of the agent, but not the same files in the install folder, which all agents share. alf reads no files when the folder is outside the ZeroClaw folder or belongs to another agent, and it gives a warning. `.alfignore` patterns are relative to the install folder.
 
@@ -369,13 +379,13 @@ For safety, `alf export` / `alf sync` **re-validate the entire include list at e
 
 ## alf sync
 
-Incremental sync to the cloud. First sync uploads a full snapshot; subsequent syncs upload deltas.
+Incremental sync to the cloud. First sync uploads a full snapshot; subsequent syncs upload deltas. Each later sync also gets the [approved edits](#approved-edits) of the agent and writes them into the workspace.
 
 The branching is driven by exactly two inputs: `last_synced_sequence` from `~/.alf/state/{agent_id}.toml` (`None` ⇒ never synced; `Some(N)` ⇒ synced at sequence N), and whether `~/.alf/state/{agent_id}-snapshot.alf` exists on disk. See [how_alf_syncs.md](how_alf_syncs.md) for the full data model, branch table, and ephemeral-runtime corner cases.
 
 **Credentials (Layer 4) sync incrementally.** Each delta carries credentials added/changed/removed since the last sync (diffed by credential `id`), so a credential added with `alf vault add` propagates on the next sync — not only at snapshot time.
 
-**Tracked-file changes re-snapshot.** Arbitrary files added via [`alf add`](#alf-add) are opaque bytes the delta format can't carry, so when a tracked file (or the include list / sync log) changes, `alf sync` uploads a fresh full snapshot — a non-destructive rollover at the current sequence (prior history retained for point-in-time restore). Memory-only syncs still push efficient deltas. See [how_alf_syncs.md](how_alf_syncs.md) §6.1.
+**Tracked-file changes re-snapshot.** Arbitrary files added via [`alf add`](#alf-add) are opaque bytes the delta format can't carry, so when a tracked file (or the include list / sync log) changes, `alf sync` uploads a fresh full snapshot — a non-destructive rollover with a new sequence (prior history retained for point-in-time restore). Memory-only syncs still push efficient deltas. See [how_alf_syncs.md, Section 6.1](how_alf_syncs.md#61-re-snapshot-on-tracked-file-change-wp3).
 
 **Upload size.** alf sends a snapshot or a delta of up to 4 MB (4,000,000 bytes) in the API request. A larger one goes through a presigned upload link.
 
@@ -391,7 +401,7 @@ The branching is driven by exactly two inputs: `last_synced_sequence` from `~/.a
 | `--workspace` | `-w` | No | Path to the agent workspace directory (default: the selected agent's mapped workspace) |
 | `--agent` | | No | Alias-or-id of the agent to sync (global flag; falls back to `ALF_AGENT`, then the sole enabled agent — see [Agent selection](#agent-selection)). Syncing a disabled agent is refused (`agent_disabled`). |
 | `--all` | | No | Sync every enabled agent sequentially, collecting per-agent results (never fail-fast). Conflicts with `--agent`. Emits one JSON object `{"ok":…,"all":true,"results":[…]}` and exits 1 when any agent failed. |
-| `--recover` | | No | Re-pull the cloud-reconstructed base (snapshot + uncompacted deltas), overwriting any local base, then take the normal delta path against it. Repairs a **missing or diverged/"poisoned"** local base — the unattended self-heal for case E9. Effective whether or not a local base already exists (since 0.1.9; previously a no-op when a base was present). Non-destructive: the workspace is untouched and the base is replaced only after a successful cloud fetch. |
+| `--recover` | | No | Re-pull the cloud-reconstructed base (snapshot + uncompacted deltas), overwriting any local base, then take the normal delta path against it. Repairs a **missing or diverged/"poisoned"** local base — the unattended self-heal for case E9. Effective whether or not a local base already exists (since 0.1.9; previously a no-op when a base was present). Non-destructive: the recovery changes no file of the workspace, and it replaces the base only after a successful cloud fetch. The approved edits come after the recovery, as in each sync. |
 | `--force-first-sync` | | No | Allow a first sync (no local state) to proceed even when an agent with this ID already exists in the cloud. Overwrites cloud history with the current workspace. See [how_alf_syncs.md](how_alf_syncs.md) case E3 before using. |
 
 Sync takes no vault-key flags: it carries the agent's ALF vault (Layer 4) into the snapshot verbatim — it is already AEAD-encrypted. See [`alf vault`](#alf-vault).
@@ -414,11 +424,12 @@ Sync takes no vault-key flags: it carries the agent's ALF vault (Layer 4) into t
       "private_memories_left_out": 0,
       "no_changes": false,
       "recovered": false,
+      "edits": { "fetched": 0, "applied": 0, "needs_review": 0, "failed": 0, "deferred": 0, "reported": 0, "more": false, "items": [] },
       "agent": { "runtime_agent": "main", "alf_agent_id": "a1b2c3d4-…", "source": "sole_enabled" }
     }
 
 `agent` reports which agent was synced and how it was selected (`flag`, `env`,
-or `sole_enabled`). `private_memories_left_out` counts the ZeroClaw memories that stay on the host, see [private memories](#zeroclaw-private-memories-and-agent-files). `changes.creates/updates/deletes` count **memory** records. The per-layer fields are each omitted when that layer is unchanged: `credentials` (Layer 4) and `principals` (Layer 2) count create/update/delete **by id**, and `identity` (Layer 1) is a boolean. A tracked-file change instead produces a re-snapshot (`"delta": false`).
+or `sole_enabled`). `edits` says what the sync did with the approved edits, see [Approved edits](#approved-edits). `private_memories_left_out` counts the ZeroClaw memories that stay on the host, see [private memories](#zeroclaw-private-memories-and-agent-files). `changes.creates/updates/deletes` count **memory** records. The per-layer fields are each omitted when that layer is unchanged: `credentials` (Layer 4) and `principals` (Layer 2) count create/update/delete **by id**, and `identity` (Layer 1) is a boolean. A tracked-file change instead produces a re-snapshot (`"delta": false`).
 
 ### JSON Output (success — no changes)
 
@@ -430,6 +441,7 @@ or `sole_enabled`). `private_memories_left_out` counts the ZeroClaw memories tha
       "private_memories_left_out": 0,
       "no_changes": true,
       "recovered": false,
+      "edits": { "fetched": 0, "applied": 0, "needs_review": 0, "failed": 0, "deferred": 0, "reported": 0, "more": false, "items": [] },
       "agent": { "runtime_agent": "main", "alf_agent_id": "a1b2c3d4-…", "source": "sole_enabled" }
     }
 
@@ -448,16 +460,151 @@ When `--recover` ran — a missing **or** diverged base was re-pulled from the c
       "private_memories_left_out": 0,
       "no_changes": false,
       "recovered": true,
+      "edits": { "fetched": 0, "applied": 0, "needs_review": 0, "failed": 0, "deferred": 0, "reported": 0, "more": false, "items": [] },
       "agent": { "runtime_agent": "main", "alf_agent_id": "a1b2c3d4-…", "source": "sole_enabled" }
     }
+
+### JSON Output (`--all`)
+
+    {
+      "ok": false,
+      "all": true,
+      "results": [
+        {
+          "runtime_agent": "main",
+          "alf_agent_id": "a1b2c3d4-…",
+          "ok": true,
+          "private_memories_left_out": 0,
+          "sequence": 5,
+          "no_changes": true,
+          "edits": { "fetched": 0, "applied": 0, "needs_review": 0, "failed": 0, "deferred": 0, "reported": 0, "more": false, "items": [] }
+        },
+        {
+          "runtime_agent": "research",
+          "alf_agent_id": "b2c3d4e5-…",
+          "ok": false,
+          "error": "…",
+          "code": "agent_id_drift",
+          "hint": "…"
+        }
+      ]
+    }
+
+`no_changes` is absent when the sync uploaded something. `code` and `hint` are absent when the error has none.
+
+### Approved edits
+
+A person can edit an agent's memory in the web app. Such an edit waits at the service until it is approved and `alf sync` gets it. `alf sync` then writes it into the live workspace, uploads the change, and reports the result. Thus `alf sync` does not only read the workspace: it also changes the targets of approved edits. A head [`alf restore`](#alf-restore) does the same, but the next sync uploads the change. [how_alf_syncs.md, Section 6.4](how_alf_syncs.md#64-approved-edits) has each step.
+
+`edits` in the output says what the sync did:
+
+    "edits": {
+      "fetched": 3,
+      "applied": 1,
+      "needs_review": 1,
+      "failed": 1,
+      "deferred": 0,
+      "reported": 3,
+      "more": false,
+      "items": [
+        { "edit_id": "0193f1c2-5d0e-7a40-9c1e-2f6b8d3a1e02", "status": "needs_review", "target_key": "e99ed6aa-a039-55cd-8845-9508c4208956", "reason": "the target changed after the edit was made" },
+        { "edit_id": "0193f1c2-5d0e-7a40-9c1e-2f6b8d3a1e03", "status": "failed", "target_key": "0193a9e0-11aa-7b2c-8d3e-4f5a6b7c8d9e", "reason": "the workspace does not hold the target of the edit (0193a9e0-11aa-7b2c-8d3e-4f5a6b7c8d9e)" },
+        { "edit_id": "0193f1c2-5d0e-7a40-9c1e-2f6b8d3a1e01", "status": "applied", "target_key": "15649895-9940-5036-8530-ecf254e41f90" }
+      ]
+    }
+
+| Field | Meaning |
+|---|---|
+| `fetched` | The approved edits that the service returned. |
+| `applied` | The workspace holds the edit, and a sync carried it. |
+| `needs_review` | The target changed after the edit was made. alf wrote nothing. A person decides in the web app. |
+| `failed` | alf cannot write the edit, or the export does not show it. |
+| `deferred` | The store was busy, or a file changed at that moment. alf wrote nothing. The edit stays approved, and the next sync tries again. |
+| `reported` | The results that the service took. This includes results of an earlier sync, so it can be higher than the other numbers. |
+| `more` | `true`: more approved edits wait at the service. Run `alf sync` again. |
+| `items` | One entry for each edit that `applied`, `needs_review`, `failed` and `deferred` count. `target_key` is the ID of the record or of the user profile, or the name of the identity block. A `deferred` edit has none, and a new record has none when it failed. `reason` says why an edit is not applied. No entry holds the text of an edit. |
+
+- **`edits` is absent** in the first sync of an agent. It is also absent when the service does not know approved edits, or gave an error. An error is a message on stderr. The sync itself succeeds in each case.
+- **An edit that is not applied does not change `ok` or the exit code.** Read `edits` to find it.
+- **`alf sync --all`** has `edits` in the entry of each agent that synced.
+- **With `--human`**, one line gives the numbers, and one line for each edit with a reason follows. alf prints nothing when there was no edit and no result:
+
+      Approved edits: 1 applied, 0 need review, 1 failed, 0 deferred (2 reported)
+        0193f1c2-5d0e-7a40-9c1e-2f6b8d3a1e05: the new text of a section must start with a level-2 heading (`## `)
+
+  When more edits wait, a last line says `More approved edits wait. Run alf sync again.`
+- **The status** is in [`alf help status`](#alf-help): results that the service does not have yet, and the time of the last check.
+
+#### What each runtime can take
+
+An edit changes only its target. All other text of the file and all other rows of the database stay the same. These rules apply to all runtimes:
+
+- **Episodic records are read-only.** These are daily files, sessions and conversations. An edit of one fails.
+- An edit fails when its file or database is read-only, or when its path has a symbolic link.
+- The new text of a section starts with a level-2 heading (`## `) and has text below it. It has no second level-2 heading. Text before the first heading of a file is a record too, and needs no heading.
+- A new record can have any text. Where the file splits at its headings, alf makes one section of the text. A text with no heading gets `## Note <date>`. The row `by_heading` of [Edits and new records](#edits-and-new-records) has the rules.
+- The identity and the user profile take only a new text, not a delete. Their file must exist and must not be empty.
+- alf writes no credentials, no configuration files and no files from [`alf add`](#alf-add). They are not targets of an edit.
+
+**OpenClaw**
+
+| Target | What alf writes |
+|---|---|
+| Section of `MEMORY.md`, `memory/gating-policies.md`, `memory/project-*.md` | Replaces or removes the section |
+| Other memory file: `memory/procedures/*.md`, `memory/curated/*.md`, `memory/active-context.md`, other `memory/*.md` | Replaces or removes the file |
+| New record | A section at the end of `MEMORY.md` |
+| Identity | `SOUL.md`, `IDENTITY.md`, `AGENTS.md` |
+| User profile | `USER.md` |
+| Daily file `memory/YYYY-MM-DD.md` | Nothing: read-only |
+
+**ZeroClaw**
+
+| Target | What alf writes |
+|---|---|
+| Memory in `brain.db` | Changes or deletes the row |
+| Section of `MEMORY.md` in the folder of the agent | Replaces or removes the section |
+| Section of a file in `memory/`, when alf reads no `brain.db` | Replaces or removes the section |
+| New record | A row in `brain.db` with the category `core`. For an agent with the Markdown backend, a section at the end of the `MEMORY.md` in its folder, which must exist. |
+| Identity | `SOUL.md`, `IDENTITY.md`, `AGENTS.md`: in the folder of the agent, else in the install folder |
+| User profile | `USER.md`, in the same folders |
+| Memory with the category `episodic` or `conversation`, daily file, session file | Nothing: read-only |
+| Private memory of one person | Nothing: read-only, and not in the backup |
+| Identity in the AIEOS format | Nothing. Change it in the AIEOS file. |
+
+- **Vector search needs `zeroclaw memory reindex` after an edit.** An edit clears the embedding of the row, because it belongs to the old text. A new row has no embedding. The keyword search finds the new text at once. The vector search finds it only after `zeroclaw memory reindex` on the host. An agent with no embedding provider needs nothing.
+- A file that several agents of the install share is read-only: an edit of one agent must not change another agent.
+- A new record fails when `brain.db` does not exist, or when it does not know the agent yet. ZeroClaw makes both when the agent first uses its memory.
+- When another program holds the lock of `brain.db` for more than 5 seconds, the edit is `deferred`.
+
+**Hermes**
+
+| Target | What alf writes |
+|---|---|
+| Entry of `memories/MEMORY.md` | Replaces or removes the entry |
+| New record | An entry at the end of `memories/MEMORY.md` |
+| Identity block `soul` | `SOUL.md` |
+| User profile | `memories/USER.md` |
+| Other identity blocks | Nothing: Hermes has no file for them |
+| Session in `state.db` | Nothing: read-only |
+
+- **Size limits.** Hermes limits both memory files. alf uses `memory.memory_char_limit` (default 2200 characters) and `memory.user_char_limit` (default 1375 characters) of `config.yaml`. An edit that makes a file longer than its limit fails, for example with `memories/MEMORY.md would have 2320 characters. The limit of Hermes is 2200 (memory.memory_char_limit)`. When a file is over its limit already, an edit that makes it shorter works.
+- **An entry that the agent changed gives `failed`, not `needs_review`.** An entry has no heading and no ID of its own, so alf cannot find it after a change.
+- Hermes separates its entries with a line that has only the character U+00A7. The new text of an entry must not have such a line.
+- A file can have several level-2 headings and no such line. It is then one entry for Hermes, but several records for alf. alf cannot change one of these records.
+- Hermes shows the new text when it loads its memory again, for example in the next session.
+
+**Generic.** The map file says what alf can change, and which source takes new records. See [Edits and new records](#edits-and-new-records).
 
 ### JSON Output (error — sequence conflict)
 
     {
       "ok": false,
-      "error": "Conflict: server has sequence 5, you sent base_sequence 3",
-      "hint": "Run 'alf restore' to pull latest, then sync again"
+      "code": "sync_upload_failed",
+      "error": "Sequence conflict: your local state is at sequence 3 but the server is at 5. Pull the latest changes first:\n  alf restore -r <runtime> -w <workspace> --agent a1b2c3d4-…",
+      "hint": "another host advanced this agent's cloud state; run the 'alf restore' command shown in the error to pull the latest state, then re-run alf sync — a plain retry hits the same conflict"
     }
+
+The same error comes when the last `alf sync` on this host stopped during its upload. If no other host syncs the agent, run `alf sync --recover` instead: see [how_alf_syncs.md, Section 6.4](how_alf_syncs.md#64-approved-edits).
 
 ### JSON Output (error — local base missing)
 
@@ -493,8 +640,8 @@ When a first sync (no local state) is attempted but `register_agent` returns 409
 | `registration_failed` | — | First-sync agent registration failed | See the error message |
 | `sync_upload_failed` | — | Other upload failures (catch-all) | See the error message |
 
-Errors without a matching class (e.g. the sequence-conflict and
-already-registered messages above) keep the two-field `{error, hint}` shape —
+Errors without a matching class (e.g. the already-registered message
+above) keep the two-field `{error, hint}` shape —
 see [Error JSON](#error-json) for the full `code` registry.
 
 ---
@@ -511,7 +658,7 @@ Download a snapshot (plus uncompacted deltas) from the service and import into a
 
 ### Modes
 
-- **Head restore (default)**: pulls the latest snapshot and all subsequent deltas, merges them, writes the merged base to `~/.alf/state/{agent-id}-snapshot.alf`, updates `~/.alf/state/{agent-id}.toml`, and imports into the workspace. After this, `alf sync` resumes against the freshly restored base.
+- **Head restore (default)**: pulls the latest snapshot and all subsequent deltas, merges them, writes the merged base to `~/.alf/state/{agent-id}-snapshot.alf`, updates `~/.alf/state/{agent-id}.toml`, and imports into the workspace. After this, `alf sync` resumes against the freshly restored base. The restore then writes the [approved edits](#approved-edits) of the agent into the workspace. It does not upload them: the next `alf sync` does, and it reports the results.
 
 - **Point-in-time preview** (`--at-sequence N`): materializes the agent as it looked after sequence `N` into `~/.alf/preview/{agent-id}/seq-{N}/`. **Neither the live workspace nor `~/.alf/state/` is touched** — the sync cursor stays at head, so `alf sync` afterwards works as if the preview never happened, and no follow-up restore is needed. *(Before v1.1.0 the preview overwrote the workspace.)* The preview directory is created `0700`, pruned to the 3 newest per agent, and expires after 24 h; `alf purge` removes an agent's previews outright. See [`docs/how_alf_syncs.md`](how_alf_syncs.md) for the rationale.
 
@@ -542,8 +689,10 @@ Download a snapshot (plus uncompacted deltas) from the service and import into a
       "memory_records": 47,
       "workspace": "/home/user/.openclaw/workspace",
       "preview": false,
-      "warnings": []
+      "warnings": ["The workspace also holds 1 approved edit(s) from after the restored sequence. The next alf sync uploads and reports them."]
     }
+
+`warnings` is absent when there is none.
 
 ### JSON Output (success, point-in-time preview)
 
@@ -608,7 +757,9 @@ The top-level `runtime` key appears only when `-r` filters the list. An empty ma
 
 ## alf purge
 
-Remove all cloud-backed snapshot and delta blobs for an agent and delete the agent registration on the service (`DELETE /v1/agents/:id`). Does not modify files under the workspace. Deletes `~/.alf/state/{agent-id}.toml` and `~/.alf/state/{agent-id}-snapshot.alf` so the next `alf sync` uploads a full snapshot again.
+Remove all cloud-backed snapshot and delta blobs for an agent and delete the agent registration on the service (`DELETE /v1/agents/:id`). Does not modify files under the workspace. Deletes `~/.alf/state/{agent-id}.toml`, `~/.alf/state/{agent-id}-snapshot.alf` and `~/.alf/state/{agent-id}.edits.json`, so the next `alf sync` uploads a full snapshot again. It also deletes the point-in-time previews of the agent.
+
+The service also deletes the history of the agent and its edits, with the approved edits that wait. For a hosted agent, it destroys the runtime of the agent too. See [Decommissioning an agent](#decommissioning-an-agent) and [Remove old private memories from the cloud](#remove-old-private-memories-from-the-cloud).
 
 ### Usage
 
@@ -831,7 +982,11 @@ The `--json` flag on `alf help status` is still accepted for backward compatibil
           "agent_id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
           "last_synced_sequence": 5,
           "last_synced_at": "2026-03-14T10:30:00Z",
-          "snapshot_exists": true
+          "snapshot_exists": true,
+          "edits": {
+            "unreported_results": 0,
+            "last_checked_at": "2026-03-14T10:30:00.454365830Z"
+          }
         }
       ],
       "agent_service_status": [
@@ -844,6 +999,8 @@ The `--json` flag on `alf help status` is still accepted for backward compatibil
         }
       ]
     }
+
+`edits` gives the state of the [approved edits](#approved-edits) on this host. `unreported_results` counts the results that the service does not have yet: the next sync sends them. `last_checked_at` is the time when the service last answered a request for approved edits, and `null` when it never did. With `--human`, a line for the agent gives the number of results that wait, when there are any.
 
 ---
 
@@ -867,7 +1024,7 @@ Protocol posture: built on rmcp, declares revision `2025-11-25`, and echo-negoti
 |---|---|---|
 | `alf_status` | `alf help status` | Config, per-agent service status, **plus** the live watch-loop stanza (active flag, per-source last tick / dirty count / backoff) and last sync outcome. The agent's one monitoring query. |
 | `alf_check` | `alf check` | Full pre-flight diagnostics (also runs discovery for supported runtimes). |
-| `alf_sync` `{recover?}` | `alf sync [--recover]` | Incremental sync; registers on first call (sets the dashboard runtime chip). Emits progress. |
+| `alf_sync` `{recover?}` | `alf sync [--recover]` | Incremental sync; registers on first call (sets the dashboard runtime chip). Writes the [approved edits](#approved-edits) into the workspace. Emits progress. |
 | `alf_restore` `{at_sequence?, dry_run?, mode?}` | `alf restore` | Head restore, point-in-time preview (read-only w.r.t. the sync cursor), dry-run listing. Pauses the watch loop. |
 | `alf_export_dry_run` | `alf export --dry-run` | The what-would-sync preview; writes nothing. |
 | `alf_track` `{path, external?}` | `alf add` | Add a file to the include list; idempotent. `--allow-root` blessing stays CLI-only. |
@@ -898,7 +1055,8 @@ Secrets and identity are set in the server's environment **before the model runs
 
 The loop is what makes MCP mode token-free (design §11). It marks a source dirty on a filesystem event plus a bounded recursive polling fingerprint (editors, DB engines, descriptor exhaustion, and unavailable notify backends can evade inotify), debounces to the interval, captures safely (v1 captures raw bytes once the source has been quiet for the debounce window — a SQLite store gets NO exemption and waits out the same window; `VACUUM INTO`-based row extraction is reserved for v2), then calls the same sync seam a tool call would. Polling honors the adapter watch surface and exclusions; an over-budget or unreadable tree is visible through `alf_status.watch.polling`, never silently treated as clean.
 
-- **Intervals.** Memory/raw changes ride the delta channel: floor **1 min**, ceiling **24 h**. A change to a tracked (`alf_track`) file triggers a **full-snapshot rollover** (§6.1) batched on its own knob — floor **15 min**, default **1 h**. Both are validation-clamped; steer them with `alf_watch_set` or the map's `watch` block.
+- **Intervals.** Memory/raw changes ride the delta channel: floor **1 min**, ceiling **24 h**. A change to a tracked (`alf_track`) file triggers a **full-snapshot rollover** ([how_alf_syncs.md, Section 6.1](how_alf_syncs.md#61-re-snapshot-on-tracked-file-change-wp3)) batched on its own knob — floor **15 min**, default **1 h**. Both are validation-clamped; steer them with `alf_watch_set` or the map's `watch` block.
+- **Approved edits.** The loop asks the service for [approved edits](#approved-edits) once in each default interval. The interval starts at the last sync or request. When edits wait, it runs one sync. `per_source` has no effect on this. A failed request does not park the loop: it asks again after the interval.
 - **Catch-up on start.** On spawn the loop dirty-scans against the base snapshot, so anything changed while no server was alive syncs on the first tick. A crashed server, a rebooted machine, and a laptop closed for a week all resolve the same way: next session, first tick, one delta.
 - **Crash-safe by SIGKILL.** The spec sanctions SIGKILL as normal shutdown, so mid-sync death is safe by construction: state writes are temp+rename atomic and the upload is sequence-CAS'd server-side, so a killed sync leaves either "old base + old state" (retry = the same delta) or "new state fully committed".
 - **Park codes.** When auto-sync parks, `alf_status` reports one of `sync_first_sync_conflict`, `sync_conflict_unresolved`, `sync_missing_base_unresolved`, `sync_poisoned_base_unresolved`, `restore_incomplete`, `watch_parked`, `auth_failed`, `watch_panicked`, `lock_unavailable`. A successful manual `alf_sync` (or an `alf_watch_set` resume) clears the park, except `restore_incomplete`: re-run the head restore for its original workspace first.
@@ -1108,7 +1266,7 @@ Retiring an agent is a deliberate human CLI operation — it is **not** an MCP t
 
     alf purge -r <runtime> -w <workspace> --agent <alias-or-id>
 
-> ⚠️ **`alf purge` executes immediately — there is no confirmation prompt.** It deletes every cloud snapshot/delta blob and the agent registration (`DELETE /v1/agents/:id`), then removes the local `~/.alf/state/{id}.toml` + `{id}-snapshot.alf`. It does **not** touch workspace files and **never deletes the local vault** (`~/.alf/vault/{id}/credentials.json`) — re-syncing after a purge re-uploads a full snapshot, credentials included. The action is not recoverable from the cloud; the optional export above is your only rollback.
+> ⚠️ **`alf purge` executes immediately — there is no confirmation prompt.** It deletes every cloud snapshot/delta blob and the agent registration (`DELETE /v1/agents/:id`), then removes the local `~/.alf/state/{id}.toml`, `{id}-snapshot.alf` and `{id}.edits.json`. The history of the agent and its waiting edits are gone too. For a hosted agent, it also destroys the runtime. It does **not** touch workspace files and **never deletes the local vault** (`~/.alf/vault/{id}/credentials.json`) — re-syncing after a purge re-uploads a full snapshot, credentials included. The action is not recoverable from the cloud; the optional export above is your only rollback.
 
 After a purge the mapping row remains (reported, not re-registered); the next `alf sync` for that agent is a fresh first sync.
 
@@ -1248,7 +1406,8 @@ For a site certificate from a private certificate authority, give the CA file to
     │   └── {agent_id}/seq-{N}/             # Point-in-time restore previews (3 newest kept)
     └── state/
         ├── {agent_id}.toml                 # Sync cursor per agent
-        └── {agent_id}-snapshot.alf         # Last snapshot (delta base)
+        ├── {agent_id}-snapshot.alf         # Last snapshot (delta base)
+        └── {agent_id}.edits.json           # Results of approved edits that the service does not have yet
 
 Per-agent vault keys for the supported runtimes live outside `~/.alf`, at
 `~/.{openclaw|zeroclaw|hermes}/state/{alf_agent_id}/.alf-vault-key`

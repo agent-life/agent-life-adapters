@@ -95,6 +95,7 @@ pub fn run(runtime: &str, workspace_flag: Option<&Path>, agent_arg: Option<&str>
     let del = client.delete_agent(agent_id)?;
 
     AgentState::delete(agent_id)?;
+    crate::curation::delete_state(agent_id)?;
     // Previews are derived copies of this agent's history — decommissioning it
     // must not leave them (with any decrypted credentials) behind (MIN-12).
     crate::commands::restore::purge_previews(agent_id);

@@ -17,6 +17,7 @@
 pub mod capture;
 pub mod engine;
 pub mod lock;
+mod own_writes;
 mod registration;
 mod rescan;
 
@@ -34,6 +35,7 @@ use crate::commands::sync;
 use crate::errors::codes;
 use crate::output::Progress;
 use engine::{Mono, SyncErrorClass, Tick, WatchConfig, WatchEngine, WatchSnapshot};
+use own_writes::OwnWrites;
 use registration::RegistrationSet;
 use rescan::{FingerprintCache, PollingIssue, RescanBudget};
 
@@ -601,6 +603,11 @@ fn compute_surface(runtime: &str, workspace: &Path, agent_id: uuid::Uuid) -> Opt
     if let Some(home) = alf_core::home_dir() {
         append_vault_spec(&mut specs, &home, agent_id);
     }
+    // Each sync opens this file, so a watched one would start the next sync.
+    let include_lock = crate::commands::add::include_lock_path(workspace);
+    for spec in &mut specs {
+        spec.exclude.push(include_lock.clone());
+    }
     let (sync_specs, rediscover_roots) = split_specs(&specs);
     let index = RootIndex::build(&sync_specs);
     let resurface_ids = sync_specs
@@ -906,6 +913,7 @@ pub async fn run_loop(
 
     publish_watch_health(&handle, "active", None, &registrations, &fingerprints);
 
+    let mut own = OwnWrites::default();
     let mut ticker = tokio::time::interval(tick_period());
     loop {
         tokio::select! {
@@ -913,6 +921,7 @@ pub async fn run_loop(
                 let now = handle.now();
                 let mut e = handle.engine.lock().expect("watch engine mutex");
                 match msg {
+                    WatchMsg::Changed(path) if own.explains(&path) => {}
                     WatchMsg::Changed(path) => {
                         for id in surface.index.ids_for(&path) {
                             if surface.resurface_ids.contains(&id) {
@@ -943,7 +952,7 @@ pub async fn run_loop(
                 }
                 let desired = desired_watch_targets(&surface.sync_specs);
                 registrations.reconcile(&mut watcher, &desired, handle.now());
-                rescan(&handle, &surface, &mut fingerprints);
+                rescan(&handle, &surface, &mut fingerprints, &own);
                 if rediscover_due(&surface.rediscover_roots, &mut rd_mtimes) {
                     // The agent set (mapping) may have changed — and with it the
                     // surface; re-derive on the next tick either way (§4.3).
@@ -957,7 +966,9 @@ pub async fn run_loop(
                     &registrations,
                     &fingerprints,
                 );
-                run_due(&handle, &runtime, workspace_flag.as_deref(), agent.as_deref(), &lock_file, &sync_lock).await;
+                if let Some(wrote) = run_due(&handle, &runtime, workspace_flag.as_deref(), agent.as_deref(), agent_id, &lock_file, &sync_lock).await {
+                    own = wrote;
+                }
             }
         }
     }
@@ -1034,8 +1045,13 @@ fn default_rescan_budget() -> RescanBudget {
 /// Recursively fingerprint the adapter-owned surface. FingerprintCache never
 /// installs a partial result as a clean baseline; an incomplete scan dirties the
 /// source once and is published through alf_status.
-fn rescan(handle: &WatchHandle, surface: &Surface, fingerprints: &mut FingerprintCache) {
-    let changed = fingerprints.rescan(default_rescan_budget());
+fn rescan(
+    handle: &WatchHandle,
+    surface: &Surface,
+    fingerprints: &mut FingerprintCache,
+    own: &OwnWrites,
+) {
+    let changed = fingerprints.rescan(default_rescan_budget(), own);
     mark_sources_dirty(handle, surface, changed);
 }
 
@@ -1055,18 +1071,39 @@ fn publish_watch_health(
     });
 }
 
+/// Ask the service whether approved edits wait. The request has a thread of its
+/// own: a slow service must not hold up the loop, and a server that stops must not
+/// wait for the answer (tokio waits for its blocking tasks).
+fn spawn_check(handle: std::sync::Arc<WatchHandle>, agent_id: uuid::Uuid, asked: Mono) {
+    std::thread::spawn(move || {
+        let edits_wait = crate::curation::edits_wait(agent_id).unwrap_or_else(|e| {
+            eprintln!(
+                "alf mcp serve: could not ask for approved edits: {e:#}. The loop asks again \
+                 after the sync interval."
+            );
+            false
+        });
+        let now = handle.now();
+        let mut e = handle.engine.lock().expect("watch engine mutex");
+        e.record_check(asked, now, edits_wait);
+    });
+}
+
 /// Poll the engine and, if a sync is due and no restore is in progress, run it
-/// under the advisory lock and record the outcome.
+/// under the advisory lock and record the outcome. Without a due sync, ask the
+/// service for approved edits when the interval is over. Returns the files that the
+/// edits of a successful sync wrote.
 async fn run_due(
     handle: &std::sync::Arc<WatchHandle>,
     runtime: &str,
     workspace_flag: Option<&Path>,
     agent: Option<&str>,
+    agent_id: uuid::Uuid,
     lock_file: &Path,
     sync_lock: &tokio::sync::Mutex<()>,
-) {
+) -> Option<OwnWrites> {
     if handle.is_restoring() {
-        return; // the pause hook: never sync mid-restore
+        return None; // the pause hook: never sync mid-restore
     }
     let now = handle.now();
     let tick = {
@@ -1074,7 +1111,13 @@ async fn run_due(
         e.poll(now)
     };
     let recover = match &tick {
-        Tick::Idle => return,
+        Tick::Idle => {
+            let mut e = handle.engine.lock().expect("watch engine mutex");
+            if e.start_check(now) {
+                spawn_check(handle.clone(), agent_id, now);
+            }
+            return None;
+        }
         Tick::Sync(_) => false,
         Tick::Recover(_) => true,
     };
@@ -1088,7 +1131,7 @@ async fn run_due(
             .lock()
             .expect("watch engine mutex")
             .abort_in_flight();
-        return;
+        return None;
     };
 
     // Cross-process coordination: contention skips this tick (retry next tick),
@@ -1103,14 +1146,14 @@ async fn run_due(
                 .lock()
                 .expect("watch engine mutex")
                 .abort_in_flight();
-            return;
+            return None;
         }
         LockDecision::Park(p) => {
             eprintln!("alf mcp serve: {} ({})", p.message, p.code);
             let mut e = handle.engine.lock().expect("watch engine mutex");
             e.abort_in_flight();
             e.park(p);
-            return;
+            return None;
         }
     };
 
@@ -1135,12 +1178,16 @@ async fn run_due(
     let now = handle.now();
     let mut e = handle.engine.lock().expect("watch engine mutex");
     match result {
-        Ok(Ok((_outcome, _selected))) => {
+        Ok(Ok((outcome, _selected))) => {
             e.record_result(now, Ok(()));
+            if outcome.can_take_more_edits() {
+                e.more_edits_wait(now);
+            }
             eprintln!(
                 "alf mcp serve: watch sync ok{}",
                 if recover { " (recovered)" } else { "" }
             );
+            return Some(OwnWrites::new(outcome.wrote));
         }
         Ok(Err(err)) => {
             let class = classify(&err);
@@ -1157,6 +1204,7 @@ async fn run_due(
             e.record_result(now, Err(SyncErrorClass::Panicked));
         }
     }
+    None
 }
 
 /// Fallback loop when the OS watcher could not be created: rescan-only, no
@@ -1196,6 +1244,7 @@ async fn drive_rescan_only(
         &fingerprints,
     );
 
+    let mut own = OwnWrites::default();
     let mut ticker = tokio::time::interval(tick_period());
     loop {
         ticker.tick().await;
@@ -1214,7 +1263,7 @@ async fn drive_rescan_only(
         }
         let desired = desired_watch_targets(&surface.sync_specs);
         registrations.reconcile_without_watcher(&desired, handle.now());
-        rescan(&handle, &surface, &mut fingerprints);
+        rescan(&handle, &surface, &mut fingerprints, &own);
         if rediscover_due(&surface.rediscover_roots, &mut rd_mtimes) {
             run_rediscovery(&runtime, &workspace);
             handle.request_resurface();
@@ -1226,15 +1275,19 @@ async fn drive_rescan_only(
             &registrations,
             &fingerprints,
         );
-        run_due(
+        let wrote = run_due(
             &handle,
             &runtime,
             workspace_flag.as_deref(),
             agent.as_deref(),
+            agent_id,
             &lock_file,
             &sync_lock,
         )
         .await;
+        if let Some(wrote) = wrote {
+            own = wrote;
+        }
     }
 }
 
@@ -1741,7 +1794,9 @@ mod tests {
                 engine.record_result(Duration::ZERO, Ok(()));
             }
             let mut fingerprints = FingerprintCache::new(&surface.sync_specs);
-            assert!(fingerprints.rescan(default_rescan_budget()).is_empty());
+            assert!(fingerprints
+                .rescan(default_rescan_budget(), &OwnWrites::default())
+                .is_empty());
 
             let changed = if change_tracked {
                 selected
@@ -1749,7 +1804,7 @@ mod tests {
                 workspace.join("ordinary.md")
             };
             std::fs::write(changed, "changed").unwrap();
-            rescan(&handle, &surface, &mut fingerprints);
+            rescan(&handle, &surface, &mut fingerprints, &OwnWrites::default());
             let dirty = handle
                 .snapshot()
                 .sources
@@ -1900,10 +1955,12 @@ mod tests {
             engine.record_result(Duration::ZERO, Ok(()));
         }
         let mut fingerprints = FingerprintCache::new(&surface.sync_specs);
-        assert!(fingerprints.rescan(default_rescan_budget()).is_empty());
+        assert!(fingerprints
+            .rescan(default_rescan_budget(), &OwnWrites::default())
+            .is_empty());
 
         std::fs::write(&selected, "created").unwrap();
-        rescan(&handle, &surface, &mut fingerprints);
+        rescan(&handle, &surface, &mut fingerprints, &OwnWrites::default());
         assert!(handle.take_resurface(), "creation requests one refresh");
         assert!(!handle.take_resurface(), "the refresh request is one-shot");
 
@@ -1935,7 +1992,7 @@ mod tests {
         );
 
         std::fs::remove_file(&selected).unwrap();
-        rescan(&handle, &surface, &mut fingerprints);
+        rescan(&handle, &surface, &mut fingerprints, &OwnWrites::default());
         assert!(handle.take_resurface(), "removal requests one refresh");
         assert!(
             !handle.take_resurface(),
@@ -2343,12 +2400,14 @@ mod tests {
         }
         let mut fingerprints = FingerprintCache::new(&surface.sync_specs);
         assert!(
-            fingerprints.rescan(default_rescan_budget()).is_empty(),
+            fingerprints
+                .rescan(default_rescan_budget(), &OwnWrites::default())
+                .is_empty(),
             "the absent logical root establishes a missing-root baseline"
         );
 
         std::fs::create_dir_all(&root).unwrap();
-        rescan(&handle, &surface, &mut fingerprints);
+        rescan(&handle, &surface, &mut fingerprints, &OwnWrites::default());
 
         assert!(
             handle.take_resurface(),
@@ -2389,14 +2448,63 @@ mod tests {
         }
         let mut fingerprints = FingerprintCache::new(&surface.sync_specs);
         assert!(
-            fingerprints.rescan(default_rescan_budget()).is_empty(),
+            fingerprints
+                .rescan(default_rescan_budget(), &OwnWrites::default())
+                .is_empty(),
             "the complete recursive scan establishes a baseline"
         );
         std::fs::write(dir.path().join("new-file.md"), "x").unwrap();
-        rescan(&handle, &surface, &mut fingerprints);
+        rescan(&handle, &surface, &mut fingerprints, &OwnWrites::default());
         let snap = handle.snapshot();
         let src = snap.sources.iter().find(|s| s.source == "memory").unwrap();
         assert!(src.dirty, "the dir-mtime backstop must dirty the source");
+    }
+
+    #[test]
+    fn rescan_ignores_the_writes_of_edits_but_not_those_of_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one.md"), dir.path().join("two.md"));
+        let new = dir.path().join("sub/new.md");
+        std::fs::write(&one, "old").unwrap();
+        std::fs::write(&two, "old").unwrap();
+        let spec = WatchSpec::dir("memory", dir.path());
+        let surface = Surface {
+            sync_specs: vec![spec.clone()],
+            rediscover_roots: vec![],
+            index: RootIndex::build(std::slice::from_ref(&spec)),
+            resurface_ids: std::collections::HashSet::new(),
+        };
+        let handle = WatchHandle::new(WatchConfig::default());
+        {
+            let mut e = handle.engine.lock().unwrap();
+            e.set_sources(&[spec], Duration::ZERO);
+            assert!(matches!(e.poll(Duration::ZERO), Tick::Sync(_)));
+            e.record_result(Duration::ZERO, Ok(()));
+        }
+        let dirty = || handle.snapshot().sources[0].dirty;
+        let mut fingerprints = FingerprintCache::new(&surface.sync_specs);
+        rescan(&handle, &surface, &mut fingerprints, &OwnWrites::default());
+
+        // Edits change one file, remove one, and add one in a new folder.
+        std::fs::write(&one, "edit").unwrap();
+        std::fs::remove_file(&two).unwrap();
+        std::fs::create_dir(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, "edit").unwrap();
+        let wrote = [&one, &two, &new].map(|path| crate::curation::WrittenFile {
+            path: path.clone(),
+            modified: file_mtime(path),
+        });
+        let own = OwnWrites::new(wrote.into());
+        rescan(&handle, &surface, &mut fingerprints, &own);
+        rescan(&handle, &surface, &mut fingerprints, &OwnWrites::default());
+        assert!(!dirty(), "the edits are the new baseline");
+
+        std::fs::write(&one, "agent").unwrap();
+        let later = file_mtime(&one).unwrap() + Duration::from_millis(10);
+        let file = std::fs::File::options().write(true).open(&one).unwrap();
+        file.set_modified(later).unwrap();
+        rescan(&handle, &surface, &mut fingerprints, &own);
+        assert!(dirty(), "a later write of the agent is not lost");
     }
 
     #[test]

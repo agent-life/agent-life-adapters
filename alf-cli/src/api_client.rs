@@ -4,14 +4,17 @@
 //! Size-aware upload: ≤4 MB uses the direct path, >4 MB uses presigned URLs.
 
 use anyhow::{bail, Context, Result};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use reqwest::StatusCode;
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::schema::EditStatus;
 
 // ---------------------------------------------------------------------------
 // Size threshold for direct vs presigned upload
@@ -25,6 +28,10 @@ const DIRECT_UPLOAD_LIMIT: usize = 4_000_000; // 4 MB
 fn uses_direct_upload(len: usize) -> bool {
     len <= DIRECT_UPLOAD_LIMIT
 }
+
+/// The time limit of a request about edits. Shorter than the limit of the client:
+/// a sync does not need these requests, so it must not wait long for them.
+const EDITS_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // Response types — aligned with the service API contract
@@ -161,13 +168,65 @@ pub struct DeleteAgentResponse {
     pub objects_removed: u32,
 }
 
+/// Returned by GET /v1/agents/:id/edits/pending: the approved edits that wait
+/// for this host.
+#[derive(Debug, Deserialize)]
+pub struct PendingEdits {
+    /// Each one is an [`alf_core::Edit`]. The caller parses them one by one, so
+    /// an edit with an unknown value does not hold back the others.
+    #[serde(default)]
+    pub edits: Vec<serde_json::Value>,
+    /// The answer has a size limit, and more edits wait.
+    #[serde(default)]
+    pub more: bool,
+}
+
+/// The result of one edit, for POST /v1/agents/:id/edits/results.
+#[derive(Debug, Serialize)]
+pub struct EditReport<'a> {
+    pub edit_id: Uuid,
+    pub status: EditStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written_hash: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<&'a SyncRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_hash: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'a str>,
+}
+
+/// The sync that carried an edit to the service.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncRef {
+    /// `delta` or `snapshot`.
+    pub kind: String,
+    pub sequence: u64,
+    pub id: Uuid,
+}
+
+/// Returned by POST /v1/agents/:id/edits/results.
+#[derive(Debug, Deserialize)]
+pub struct EditResultsResponse {
+    #[serde(default)]
+    pub recorded: Vec<Uuid>,
+    #[serde(default)]
+    pub ignored: Vec<IgnoredResult>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IgnoredResult {
+    pub edit_id: Uuid,
+    #[serde(default)]
+    pub reason: String,
+}
+
 /// Structured error from the service (e.g. 409 conflict body).
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct ApiErrorBody {
-    #[allow(dead_code)]
     error: String,
-    #[allow(dead_code)]
     detail: Option<String>,
 }
 
@@ -627,6 +686,54 @@ impl ApiClient {
             .context("failed to parse pull deltas response")
     }
 
+    // ── Approved edits ────────────────────────────────────────────
+
+    /// Get the approved edits of an agent. `None`: this service has no curation.
+    pub fn pending_edits(&self, agent_id: Uuid) -> Result<Option<PendingEdits>> {
+        let request = self.http.get(format!(
+            "{}/agents/{}/edits/pending",
+            self.api_url, agent_id
+        ));
+        self.edits_request(request)
+    }
+
+    /// Send the results of edits. `None`: this service has no curation.
+    pub fn send_edit_results(
+        &self,
+        agent_id: Uuid,
+        results: &[EditReport<'_>],
+    ) -> Result<Option<EditResultsResponse>> {
+        let request = self
+            .http
+            .post(format!(
+                "{}/agents/{}/edits/results",
+                self.api_url, agent_id
+            ))
+            .json(&serde_json::json!({ "results": results }));
+        self.edits_request(request)
+    }
+
+    fn edits_request<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<Option<T>> {
+        let resp = request
+            .header(AUTHORIZATION, format!("Bearer {}", self.api_key))
+            .timeout(EDITS_TIMEOUT)
+            .send()
+            .context("failed to contact sync service")?;
+        let status = resp.status();
+        if status.is_success() {
+            let answer = resp.json().context("failed to parse the answer")?;
+            return Ok(Some(answer));
+        }
+        let body = resp.json::<ApiErrorBody>().ok();
+        if has_no_curation(status, body.as_ref()) {
+            return Ok(None);
+        }
+        bail!(
+            "HTTP {status}{}",
+            body.map(|b| format!(": {}", b.error)).unwrap_or_default()
+        )
+    }
+
     // ── Internal helpers ──────────────────────────────────────────
 
     fn authed_get(&self, path: &str) -> Result<reqwest::blocking::Response> {
@@ -653,6 +760,18 @@ fn load_ca_file(path: &Path) -> Result<Vec<reqwest::Certificate>> {
         bail!("CA file {} holds no PEM certificate", path.display());
     }
     Ok(certs)
+}
+
+/// Whether an error answer to a request about edits means that the service has no
+/// curation routes. The gateway of an older cloud refuses an unknown route with
+/// 403, and its body is not an error of the service. An older site answers 404
+/// with the detail `unknown route`. A missing agent is a 404 too.
+fn has_no_curation(status: StatusCode, body: Option<&ApiErrorBody>) -> bool {
+    match status {
+        StatusCode::FORBIDDEN => body.is_none(),
+        StatusCode::NOT_FOUND => body.and_then(|b| b.detail.as_deref()) == Some("unknown route"),
+        _ => false,
+    }
 }
 
 /// Check that a response has the expected status code.
@@ -785,6 +904,31 @@ mod tests {
                 format!("{err:#}").contains(&path.display().to_string()),
                 "{err:#}"
             );
+        }
+    }
+
+    #[test]
+    fn which_answers_mean_that_the_service_has_no_curation() {
+        for (status, body, none) in [
+            // The gateway of the cloud, for a route that it does not know.
+            (403, r#"{"message":"Missing Authentication Token"}"#, true),
+            (403, "<html>Forbidden</html>", true),
+            // A key without the scope of the route.
+            (403, r#"{"error":"forbidden","detail":"scope"}"#, false),
+            (
+                404,
+                r#"{"error":"not_found","detail":"unknown route"}"#,
+                true,
+            ),
+            (404, r#"{"error":"not_found","detail":"agent x"}"#, false),
+            (404, r#"{"error":"not_found"}"#, false),
+            (404, "", false),
+            (401, "", false),
+            (500, "", false),
+        ] {
+            let parsed = serde_json::from_str(body).ok();
+            let status = StatusCode::from_u16(status).unwrap();
+            assert_eq!(has_no_curation(status, parsed.as_ref()), none, "{body}");
         }
     }
 

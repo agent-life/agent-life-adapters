@@ -14,8 +14,10 @@
 //! in place — moving them would separate the types from their builders for no
 //! reachability gain.
 
+use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// JSON-serializable status (paths as strings). Printed verbatim by
 /// `alf help status`; embedded in [`StatusResult`] for the MCP `alf_status`
@@ -40,6 +42,61 @@ pub struct AgentJson {
     pub last_synced_sequence: u64,
     pub last_synced_at: Option<String>,
     pub snapshot_exists: bool,
+    /// The approved edits of this agent, as this host knows them.
+    pub edits: EditsStatus,
+}
+
+/// The state of the approved edits of one agent on this host.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
+pub struct EditsStatus {
+    /// Results that the service has not taken yet. The next sync sends them.
+    pub unreported_results: usize,
+    /// When the service last answered a request for approved edits.
+    pub last_checked_at: Option<DateTime<Utc>>,
+}
+
+/// What one sync did with the approved edits of the agent. The CLI prints it as
+/// `edits` in the result of `alf sync`, and the MCP tool `alf_sync` returns it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
+pub struct EditsSummary {
+    /// The approved edits that the service returned.
+    pub fetched: usize,
+    /// The sync shows the edit, and the store of the agent holds it.
+    pub applied: usize,
+    /// The target changed after the edit was made. Nothing was written.
+    pub needs_review: usize,
+    pub failed: usize,
+    /// Nothing was written. The edit stays approved, and the next sync tries again.
+    pub deferred: usize,
+    /// The results that the service took, also those of an earlier sync.
+    pub reported: usize,
+    /// More approved edits wait at the service. The next sync gets them.
+    pub more: bool,
+    /// The edits that the counts from `applied` to `deferred` count.
+    pub items: Vec<EditItem>,
+}
+
+/// One edit in [`EditsSummary`].
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct EditItem {
+    pub edit_id: Uuid,
+    pub status: EditStatus,
+    /// The record, identity block, or principal. For a new record, its ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_key: Option<String>,
+    /// Why the edit is not applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The first three are results that the service takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EditStatus {
+    Applied,
+    NeedsReview,
+    Failed,
+    Deferred,
 }
 
 #[derive(Serialize, JsonSchema)]

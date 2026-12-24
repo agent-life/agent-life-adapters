@@ -157,7 +157,10 @@ In `agent-life-adapters`:
 Zero-secret lifecycle CI tiers (no backend; the MCP generic kit is here):
 
     python3 tests/lifecycle/driver.py --framework zeroclaw --llm none --backend none --ci --stages Z1-Z3,Z13
-    python3 tests/lifecycle/driver.py --framework generic  --llm none --backend none --ci --stages Z1-Z3,Z13
+    python3 tests/lifecycle/driver.py --framework generic  --llm none --backend none --ci --stages Z1-Z3,Z13,Z18
+
+Z18 tests approved edits in the watch loop. It uses a mock service inside the container, so the
+image of the generic framework has `python3`.
 
 Canonical pre-release lifecycle runs (real install + real backend; see
 [tests/lifecycle/README.md](tests/lifecycle/README.md)):

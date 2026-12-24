@@ -77,7 +77,7 @@ struct RawConfig {
     _extra: HashMap<String, toml::Value>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct RawMemorySection {
     #[serde(default = "default_backend")]
     backend: String,
@@ -89,6 +89,20 @@ struct RawMemorySection {
     vector_weight: f64,
     #[serde(default = "default_keyword_weight")]
     keyword_weight: f64,
+}
+
+/// Used when `config.toml` has no `[memory]` section. A derived `Default` would
+/// ignore the field defaults above and give an empty backend name.
+impl Default for RawMemorySection {
+    fn default() -> Self {
+        Self {
+            backend: default_backend(),
+            auto_save: default_true(),
+            embedding_provider: default_embedding(),
+            vector_weight: default_vector_weight(),
+            keyword_weight: default_keyword_weight(),
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -349,6 +363,34 @@ encrypt = true
         assert_eq!(cfg.vector_weight, 0.8);
         assert_eq!(cfg.identity_format, IdentityFormat::OpenClaw);
         assert!(cfg.secrets_encrypt);
+    }
+
+    /// The bare ZeroClaw install writes no `[memory]` section. The defaults
+    /// must match ZeroClaw's own (`backend = "sqlite"`).
+    #[test]
+    fn missing_memory_section_uses_zeroclaw_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = write_config(tmp.path(), "schema_version = 4\n");
+        let cfg = parse_config(&path).unwrap().unwrap();
+        assert_eq!(cfg.memory_backend, MemoryBackend::Sqlite);
+        assert!(cfg.auto_save);
+        assert_eq!(cfg.embedding_provider, "none");
+        assert_eq!(cfg.vector_weight, 0.7);
+        assert_eq!(cfg.keyword_weight, 0.3);
+    }
+
+    #[test]
+    fn explicit_non_sqlite_backend_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (backend, expected) in [
+            ("markdown", MemoryBackend::Markdown),
+            ("none", MemoryBackend::None),
+            ("lucid", MemoryBackend::Unsupported),
+        ] {
+            let path = write_config(tmp.path(), &format!("[memory]\nbackend = \"{backend}\"\n"));
+            let cfg = parse_config(&path).unwrap().unwrap();
+            assert_eq!(cfg.memory_backend, expected);
+        }
     }
 
     #[test]

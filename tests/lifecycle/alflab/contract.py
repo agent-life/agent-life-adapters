@@ -93,6 +93,11 @@ class FrameworkKit(ABC):
     # the watch loop auto-uploaded the deltas. Only hermes-mcp sets it; every
     # other kit leaves it False, so Z16 SKIPs.
     watch_autosync_mode: bool = False
+    # When True, the Z18 stage runs: the watch loop applies an approved edit against
+    # a mock service inside the container, with no cloud. The image needs python3.
+    # `service_edit_file` is a mapped file that holds exactly one memory record.
+    service_edits_mode: bool = False
+    service_edit_file: str = ""
 
     def __init__(self, env: KitEnv):
         self.env = env

@@ -38,6 +38,8 @@ use alf_core::{
 };
 
 use crate::api_client::{ApiClient, EditReport, SyncRef};
+use crate::commands::mcp::watch::{lock::try_acquire, lock_path};
+use crate::config::Config;
 use crate::fs_private::write_private_atomic;
 use crate::output::Progress;
 use crate::schema::{EditItem, EditStatus, EditsStatus, EditsSummary};
@@ -795,8 +797,6 @@ impl Edits {
 }
 
 /// A file that the apply step wrote.
-// The watch loop will read it, to tell these writes from the writes of the agent.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WrittenFile {
     pub path: PathBuf,
@@ -826,6 +826,34 @@ pub(crate) fn apply_after_restore(
     let mut edits = Edits::open(agent_id, progress)?;
     edits.fetch_and_apply(client, adapt, binding, progress);
     Ok(edits.state.results.iter().filter(|r| r.is_open()).count())
+}
+
+/// Whether approved edits wait for the agent. The watch loop asks this between two
+/// syncs, without the lock of the agent.
+pub(crate) fn edits_wait(agent_id: Uuid) -> Result<bool> {
+    let client = ApiClient::from_config(&Config::load()?)?;
+    let Some(pending) = client.pending_edits(agent_id)? else {
+        return Ok(false);
+    };
+    if pending.edits.is_empty() {
+        // Only `alf_status` reads this time, so an error does not matter. With
+        // edits, the sync that gets them stores it.
+        let _ = store_check_time(agent_id);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Write the time of a check into the state file, unless another process holds the
+/// lock of the agent and can write the file now.
+fn store_check_time(agent_id: Uuid) -> Result<()> {
+    if let Some(_lock) = try_acquire(&lock_path(agent_id)?)? {
+        let path = state_path(agent_id)?;
+        let mut state = load_state(&path)?;
+        state.last_checked_at = Some(Utc::now());
+        save_state(&path, &state)?;
+    }
+    Ok(())
 }
 
 /// Stop the process at a named point, as a crash does. Only in a build with the

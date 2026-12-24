@@ -56,6 +56,8 @@ class GenericKit(FrameworkKit):
     memory_store_label = "mapped markdown (.alf-map.json)"
     memory_topology = "isolated"            # one workspace = one agent
     memory_shape = "append"                 # dated journal files, never rewritten
+    service_edits_mode = True               # the Z18 stage
+    service_edit_file = "knowledge/facts.md"
 
     def seed_narrative(self) -> str:
         return ("No-LLM tier: the seeder writes the four round-1 markers as `## `-"

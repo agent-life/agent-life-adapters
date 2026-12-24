@@ -283,7 +283,7 @@ for tier in "${TIERS[@]}"; do
                 skip_tier lifecycle-generic "docker not available (daemon running?)"
             else
                 run_tier lifecycle-generic python3 tests/lifecycle/driver.py \
-                    --framework generic --llm none --backend none --ci --stages Z1-Z3,Z13
+                    --framework generic --llm none --backend none --ci --stages Z1-Z3,Z13,Z18
             fi ;;
         lifecycle-llm)
             if ! have python3; then

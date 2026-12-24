@@ -290,6 +290,24 @@ impl SourceState {
     }
 }
 
+/// The service as a source: a person can approve an edit while no file changes.
+///
+/// It is not one of the sources of the watch surface. It has no file, so no
+/// quiesce window, and a memory source can have the same id.
+#[derive(Debug, Default)]
+struct ServiceSource {
+    /// When the last request or sync asked for approved edits. Starts at zero: the
+    /// catch-up sync asks first.
+    last_ask: Mono,
+    /// The start of the request that runs now.
+    asking: Option<Mono>,
+    /// Approved edits wait, and this is the time when a sync is due for them.
+    sync_due: Option<Mono>,
+}
+
+/// The id of [`ServiceSource`] in the reason of a sync.
+pub const SERVICE_SOURCE_ID: &str = "service";
+
 /// What the driver should do this tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tick {
@@ -326,6 +344,7 @@ pub struct SourceSnapshot {
 pub struct WatchEngine {
     config: WatchConfig,
     sources: BTreeMap<String, SourceState>,
+    service: ServiceSource,
     /// True between a returned [`Tick::Sync`]/[`Tick::Recover`] and its
     /// [`record_result`](Self::record_result) — the single-flight guard.
     syncing: bool,
@@ -380,6 +399,7 @@ impl WatchEngine {
         Self {
             config,
             sources: BTreeMap::new(),
+            service: ServiceSource::default(),
             syncing: false,
             backoff: None,
             parked: None,
@@ -525,13 +545,14 @@ impl WatchEngine {
         // deliberately: a delta ride-along is free (already in the export, no
         // rollover), so blocking on them would delay capture for zero benefit.
         let dirty: Vec<&SourceState> = self.sources.values().filter(|s| s.dirty).collect();
-        if dirty.is_empty() {
+        let edits_due = self.service.sync_due.is_some_and(|due| now >= due);
+        if dirty.is_empty() && !edits_due {
             return Tick::Idle;
         }
         let all_quiesced = dirty
             .iter()
             .all(|s| s.quiesced(now, self.config.quiesce_window));
-        let any_due = dirty.iter().any(|s| s.cooled_down(now));
+        let any_due = edits_due || dirty.iter().any(|s| s.cooled_down(now));
         let tracked_blocked = dirty.iter().any(|s| s.tracked && !s.cooled_down(now));
         if !(all_quiesced && any_due) || tracked_blocked {
             return Tick::Idle;
@@ -547,7 +568,45 @@ impl WatchEngine {
             .iter()
             .filter(|(_, s)| s.dirty)
             .map(|(id, _)| id.clone())
+            .chain(self.service.sync_due.map(|_| SERVICE_SOURCE_ID.into()))
             .collect()
+    }
+
+    /// Whether the driver must ask the service for approved edits now: once in each
+    /// sync interval of the agent, counted from the last request or sync. The driver
+    /// gives the answer to [`record_check`](Self::record_check), with `now` as the
+    /// start. A sync asks too, so there is no request when one is due for edits.
+    pub fn start_check(&mut self, now: Mono) -> bool {
+        let idle = !self.syncing
+            && !self.config.paused
+            && self.parked.is_none()
+            && self.backoff.is_none_or(|b| now >= b.until)
+            && self.service.sync_due.is_none();
+        if !idle || now.saturating_sub(self.service.last_ask) < self.config.default_interval {
+            return false;
+        }
+        self.service.last_ask = now;
+        self.service.asking = Some(now);
+        true
+    }
+
+    /// The answer to the request that started at `asked`: whether approved edits
+    /// wait. A failed request counts as "no": the loop asks again after the interval.
+    pub fn record_check(&mut self, asked: Mono, now: Mono, edits_wait: bool) {
+        // A sync that started after the request got the edits itself.
+        if self.service.asking != Some(asked) {
+            return;
+        }
+        self.service.asking = None;
+        if edits_wait {
+            self.service.sync_due = Some(now);
+        }
+    }
+
+    /// The last sync took a part of the approved edits, and more wait. The next sync
+    /// comes after the shortest interval of a sync.
+    pub fn more_edits_wait(&mut self, now: Mono) {
+        self.service.sync_due = Some(now + delta_floor());
     }
 
     /// Enter the single-flight state, snapshotting each dirty source's
@@ -561,6 +620,7 @@ impl WatchEngine {
             .map(|(id, s)| (id.clone(), s.dirty_count))
             .collect();
         self.syncing = true;
+        self.service.asking = None;
         self.in_flight_recover = false;
     }
 
@@ -583,6 +643,9 @@ impl WatchEngine {
                         }
                     }
                 }
+                // Each sync asks for the approved edits itself.
+                self.service.last_ask = now;
+                self.service.sync_due = None;
                 self.backoff = None;
                 self.recover_attempted = false;
                 self.recover_pending = false;
@@ -1464,6 +1527,140 @@ mod tests {
             t += gap;
         }
         assert!(!e.is_parked(), "the success reset the panic budget");
+    }
+
+    /// An engine after its catch-up sync at t=0, with a sync interval of 60 s.
+    fn engine_after_catch_up() -> WatchEngine {
+        let mut e = engine_one_source(Duration::ZERO);
+        assert!(matches!(e.poll(secs(0)), Tick::Sync(_)));
+        e.record_result(secs(0), Ok(()));
+        e
+    }
+
+    #[test]
+    fn an_approved_edit_starts_one_sync() {
+        let mut e = engine_after_catch_up();
+        assert!(!e.start_check(secs(59)), "the catch-up sync asked at t=0");
+        assert!(e.start_check(secs(60)));
+        assert_eq!(e.poll(secs(60)), Tick::Idle, "no answer yet");
+        assert!(!e.start_check(secs(61)), "one request in each interval");
+        e.record_check(secs(60), secs(62), true);
+        assert!(
+            !e.start_check(secs(200)),
+            "the sync that is due asks itself"
+        );
+        assert_eq!(e.poll(secs(62)), Tick::Sync(vec!["service".into()]));
+        e.record_result(secs(63), Ok(()));
+        for t in 63..123 {
+            assert_eq!(e.poll(secs(t)), Tick::Idle);
+            assert!(!e.start_check(secs(t)), "the sync asked at t=63");
+        }
+        assert!(e.start_check(secs(123)));
+    }
+
+    #[test]
+    fn an_empty_answer_or_a_failed_request_starts_no_sync() {
+        // The driver gives both as "no edits wait".
+        let mut e = engine_after_catch_up();
+        for t in [60, 120, 180, 240, 300] {
+            assert!(e.start_check(secs(t)), "asks again at the next interval");
+            e.record_check(secs(t), secs(t + 30), false);
+            assert_eq!(e.poll(secs(t + 30)), Tick::Idle);
+            assert!(!e.start_check(secs(t + 59)));
+            assert!(!e.is_parked());
+        }
+    }
+
+    #[test]
+    fn a_request_without_an_answer_does_not_stop_the_loop() {
+        let mut e = engine_after_catch_up();
+        assert!(e.start_check(secs(60)));
+        e.mark_dirty("journal", secs(61));
+        assert_eq!(e.poll(secs(61)), Tick::Sync(vec!["journal".into()]));
+        e.record_result(secs(62), Ok(()));
+        assert!(e.start_check(secs(122)));
+    }
+
+    #[test]
+    fn a_sync_makes_an_older_answer_useless() {
+        let mut e = engine_after_catch_up();
+        assert!(e.start_check(secs(60)));
+        e.mark_dirty("journal", secs(61));
+        assert!(matches!(e.poll(secs(61)), Tick::Sync(_)));
+        // During the sync, and after it.
+        e.record_check(secs(60), secs(62), true);
+        e.record_result(secs(63), Ok(()));
+        e.record_check(secs(60), secs(64), true);
+        assert_eq!(e.poll(secs(64)), Tick::Idle, "the sync got the edits");
+    }
+
+    #[test]
+    fn a_failed_sync_keeps_the_edits_due() {
+        let mut e = engine_after_catch_up();
+        assert!(e.start_check(secs(60)));
+        e.record_check(secs(60), secs(60), true);
+        assert!(matches!(e.poll(secs(60)), Tick::Sync(_)));
+        e.record_result(secs(60), Err(SyncErrorClass::Transient));
+        assert_eq!(e.poll(secs(64)), Tick::Idle, "backs off");
+        assert!(!e.start_check(secs(64)));
+        assert_eq!(e.poll(secs(65)), Tick::Sync(vec!["service".into()]));
+        // The lock of the agent was busy.
+        e.abort_in_flight();
+        assert_eq!(e.poll(secs(66)), Tick::Sync(vec!["service".into()]));
+    }
+
+    #[test]
+    fn a_paused_or_parked_agent_asks_for_nothing() {
+        let mut e = engine_after_catch_up();
+        let mut cfg = e.config().clone();
+        cfg.paused = true;
+        e.set_config(cfg.clone());
+        assert!(!e.start_check(secs(1000)));
+        cfg.paused = false;
+        e.set_config(cfg);
+        assert!(e.start_check(secs(1000)));
+
+        e.mark_dirty("journal", secs(1001));
+        assert!(matches!(e.poll(secs(1001)), Tick::Sync(_)));
+        assert!(!e.start_check(secs(2000)), "not during a sync");
+        e.record_result(secs(2000), Err(SyncErrorClass::Fatal));
+        assert!(e.is_parked());
+        assert!(!e.start_check(secs(9000)));
+        // An answer that comes after the park waits for the end of the park.
+        assert_eq!(e.poll(secs(9000)), Tick::Idle);
+    }
+
+    #[test]
+    fn more_edits_come_with_a_sync_after_the_shortest_interval() {
+        let mut e = engine_after_catch_up();
+        let mut cfg = e.config().clone();
+        cfg.set_default(secs(900));
+        e.set_config(cfg);
+        assert!(!e.start_check(secs(899)));
+        assert!(e.start_check(secs(900)));
+        e.record_check(secs(900), secs(900), true);
+        assert!(matches!(e.poll(secs(900)), Tick::Sync(_)));
+        e.record_result(secs(900), Ok(()));
+        e.more_edits_wait(secs(900));
+        assert_eq!(e.poll(secs(959)), Tick::Idle);
+        assert_eq!(e.poll(secs(960)), Tick::Sync(vec!["service".into()]));
+        e.record_result(secs(960), Ok(()));
+        assert_eq!(e.poll(secs(1800)), Tick::Idle);
+    }
+
+    #[test]
+    fn edits_wait_for_a_file_that_the_agent_writes() {
+        let mut e = engine_one_source(secs(3));
+        assert!(matches!(e.poll(secs(0)), Tick::Sync(_)));
+        e.record_result(secs(0), Ok(()));
+        assert!(e.start_check(secs(60)));
+        e.record_check(secs(60), secs(60), true);
+        e.mark_dirty("journal", secs(60));
+        assert_eq!(e.poll(secs(62)), Tick::Idle);
+        assert_eq!(
+            e.poll(secs(63)),
+            Tick::Sync(vec!["journal".into(), "service".into()])
+        );
     }
 
     #[test]

@@ -65,6 +65,9 @@ pub fn watch_paths(workspace: &Path) -> Vec<WatchSpec> {
         specs.push(
             WatchSpec::dir(*dir, root.clone())
                 .excluding([root.join(".git")])
+                // Only `memories/` has them. Hermes and the edits of alf take these
+                // locks for each write; the files hold no text.
+                .excluding(["MEMORY.md.lock", "USER.md.lock"].map(|name| root.join(name)))
                 .resurfacing(),
         );
     }
@@ -233,7 +236,19 @@ mod tests {
                 "{dir} must refresh the watch surface on creation"
             );
             assert_eq!(spec.roots, vec![home.join(dir)]);
-            assert_eq!(spec.exclude, vec![home.join(dir).join(".git")]);
+            assert!(spec.exclude.contains(&home.join(dir).join(".git")));
+        }
+    }
+
+    #[test]
+    fn the_locks_of_the_memory_files_are_not_watched() {
+        let home = Path::new("/h");
+        let specs = watch_paths(home);
+        let memories = by_id(&specs, "memories").unwrap();
+        for name in ["MEMORY.md", "USER.md"] {
+            let lock = home.join(format!("memories/{name}.lock"));
+            assert!(memories.exclude.contains(&lock));
+            assert!(!memories.exclude.contains(&home.join("memories").join(name)));
         }
     }
 

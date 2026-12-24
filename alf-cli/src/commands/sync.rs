@@ -123,10 +123,19 @@ pub(crate) struct SyncOutcome {
     snapshot_path: PathBuf,
     /// `None`: the service gave no answer about edits.
     edits: Option<EditsSummary>,
-    /// The files that the approved edits changed in the live store.
-    // The watch loop will read it.
-    #[allow(dead_code)]
+    /// The files that the approved edits changed in the live store. The watch loop
+    /// tells these writes from the writes of the agent.
     pub(crate) wrote: Vec<WrittenFile>,
+}
+
+impl SyncOutcome {
+    /// More approved edits wait at the service, and another sync now can get them.
+    /// When the service took no result, it would send the same edits again.
+    pub(crate) fn can_take_more_edits(&self) -> bool {
+        self.edits
+            .as_ref()
+            .is_some_and(|edits| edits.more && edits.reported > 0)
+    }
 }
 
 #[derive(Serialize, JsonSchema)]

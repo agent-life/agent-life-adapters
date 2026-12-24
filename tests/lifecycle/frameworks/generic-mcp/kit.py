@@ -69,6 +69,7 @@ class GenericMcpKit(GenericKit):
     image_tag = "alf-lifecycle-generic-mcp"   # layered on alf-lifecycle-generic
     memory_store_label = "mapped markdown + sqlite (.alf-map.json)"
     memory_shape = "curated"                  # rewritten in place → Z14 runs
+    service_edits_mode = False                # Z18 runs on the generic tier
 
     # -- fixture: reuse generic's tree, overlay the map, add brain.db ----------
 

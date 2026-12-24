@@ -17,10 +17,13 @@ archive.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import threading
 import time
 import tomllib
+from pathlib import Path
 
 from . import archives, events, scenario, snapshots, verify
 from .contract import SkipStage
@@ -1858,6 +1861,147 @@ def z17_multiagent_watch_vault(run, result: StageResult):
 # Registry — (stage_id, title, uses_alf, fn)
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Z18 — approved edits in the watch loop, against a mock service
+# ---------------------------------------------------------------------------
+
+def z18_service_edits(run, result: StageResult):
+    kit, nar = run.kit, run.narrator
+    if not kit.service_edits_mode:
+        raise SkipStage(f"{kit.name}: approved edits run on the generic tier only", wp="Z18")
+    if run.backend != "none":
+        raise SkipStage("Z18 brings its own mock service; run it with --backend none")
+    nar.explain("""
+        Z18: a person approves an edit while no file changes. The watch loop of
+        `alf mcp serve` asks the service once in each sync interval, writes the
+        edit into the live file, and runs exactly one sync. Its own write starts no
+        second sync. A later write of the agent to the same file does start one.
+        The service is a mock inside the container: no cloud, no secrets, no LLM.
+    """)
+    nar.flow("approved edit ──▶ watch loop asks ──▶ live file + 1 delta + 1 result")
+
+    # The interval comes from the environment below, not from the map.
+    map_file = run.paths.home / ".alf-map.json"
+    memory_map = json.loads(map_file.read_text(encoding="utf-8"))
+    memory_map.pop("watch", None)
+    map_file.write_text(json.dumps(memory_map, indent=2), encoding="utf-8")
+
+    folder = run.paths.alf_home / "mock-service"
+    folder.mkdir()
+    shutil.copy(Path(__file__).with_name("mock_service.py"), folder)
+    in_container = "/home/agent/.alf/mock-service"
+    service = run.container.exec_stdio(
+        ["python3", f"{in_container}/mock_service.py", in_container])
+    server = None
+    log: list = []
+
+    def wait_for(done, seconds: float = 60) -> bool:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if done():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def checks() -> int:
+        requests = folder / "requests.log"
+        text = requests.read_text(encoding="utf-8") if requests.is_file() else ""
+        return text.count("/edits/pending\n")
+
+    def syncs() -> int:
+        return "".join(log).count("watch sync ok")
+
+    def syncs_after_more_checks() -> int:
+        """The number of syncs, after the loop had the time for each other sync."""
+        start = checks()
+        wait_for(lambda: checks() >= start + 4)
+        return syncs()
+
+    try:
+        if not wait_for(lambda: (folder / "port").is_file() and (folder / "port").read_text()):
+            result.add(_passfail(False, "Z18: the mock service is up"))
+            return
+        server = run.container.exec_stdio(
+            ["alf", "mcp", "serve", "-r", kit.name, "-w", kit.home_mount],
+            env={
+                # Its own home: the config of the run names no service.
+                "ALF_HOME": in_container,
+                "ALF_API_KEY": "mock-service",
+                "ALF_API_URL": f"http://127.0.0.1:{(folder / 'port').read_text()}",
+                "ALF_WATCH_DELTA_FLOOR_MS": "1000",
+                "ALF_WATCH_QUIESCE_MS": "500",
+                "ALF_WATCH_DEFAULT_INTERVAL_MS": "1000",
+                "ALF_WATCH_TICK_MS": "500",
+            })
+
+        def drain():
+            for line in iter(server.proc.stderr.readline, b""):
+                log.append(line.decode(errors="replace"))
+        threading.Thread(target=drain, daemon=True).start()
+
+        first = wait_for(lambda: syncs() == 1)
+        idle = syncs_after_more_checks()
+        result.add(_passfail(first and idle == 1,
+                             "no approved edit: the loop asks and does not sync",
+                             f"{idle} sync(s), {checks()} requests; {''.join(log)[-300:]}"
+                             if idle != 1 else f"{checks()} requests"))
+
+        live = run.paths.home / kit.service_edit_file
+        old = live.read_text(encoding="utf-8")
+        record = next(r for r in archives.memory_records(folder / "sync-1.alf")
+                      if r["content"].strip() == old.strip())
+        text = old.rstrip() + "\n\nZ18-APPROVED-EDIT\n"
+        edit = {
+            "id": "00000000-0000-4000-8000-0000000000ed", "layer": "memory",
+            "operation": "update", "target_key": record["id"], "content": text,
+            "content_hash": _content_hash(text),
+            "base_hash": _content_hash(record["content"]), "note_for": None,
+        }
+        new = folder / "edits.json.new"
+        new.write_text(json.dumps([edit]), encoding="utf-8")
+        new.replace(folder / "edits.json")
+
+        wait_for((folder / "results.json").is_file)
+        after_edit = syncs_after_more_checks()
+        results = json.loads((folder / "results.json").read_text(encoding="utf-8")) \
+            if (folder / "results.json").is_file() else []
+        result.add(_passfail("Z18-APPROVED-EDIT" in live.read_text(encoding="utf-8"),
+                             "the live file holds the approved edit"))
+        result.add(_passfail(
+            [(r["status"], (r.get("sync") or {}).get("sequence")) for r in results]
+            == [("applied", 2)],
+            "the service got one result, and it names the delta", json.dumps(results)[:300]))
+        delta = folder / "sync-2.alf"
+        result.add(_passfail(
+            delta.is_file() and bool(
+                archives.scan_markers(delta, ["Z18-APPROVED-EDIT"], "memory/")
+                ["Z18-APPROVED-EDIT"]),
+            "the delta holds the approved edit as a memory record"))
+        result.add(_passfail(after_edit == 2, "one approved edit starts exactly one sync",
+                             f"{after_edit - 1} sync(s) after the edit"))
+
+        with live.open("a", encoding="utf-8") as f:
+            f.write("\nZ18-WRITE-OF-THE-AGENT\n")
+        wait_for(lambda: syncs() > after_edit)
+        after_write = syncs_after_more_checks()
+        delta = folder / "sync-3.alf"
+        result.add(_passfail(
+            after_write == after_edit + 1 and delta.is_file() and bool(
+                archives.scan_markers(delta, ["Z18-WRITE-OF-THE-AGENT"], "memory/")
+                ["Z18-WRITE-OF-THE-AGENT"]),
+            "a later write of the agent to the same file is not lost",
+            f"{after_write - after_edit} sync(s) after the write"))
+    finally:
+        for session in (server, service):
+            if session is not None:
+                session.close()
+
+
+def _content_hash(text: str) -> str:
+    """The content hash of the format: the text without its trailing white space."""
+    return "sha256:" + hashlib.sha256(text.rstrip().encode()).hexdigest()
+
+
 REGISTRY = [
     ("z01", "Standard install probe (pinned) + LLM wiring", False, z01_install_probe),
     ("z02", "Marked memories via the framework's real store", False, z02_seed_markers),
@@ -1880,6 +2024,7 @@ REGISTRY = [
      z16_watch_autosync),
     ("z17", "Multi-agent watch — 2 loops, both workspaces, 3 file edits + vault ⊙", True,
      z17_multiagent_watch_vault),
+    ("z18", "Approved edit: watch loop, one sync, mock service", True, z18_service_edits),
 ]
 
 STAGE_IDS = [sid for sid, *_ in REGISTRY]

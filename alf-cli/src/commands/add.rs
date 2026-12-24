@@ -143,13 +143,18 @@ fn resolve_workspace(
     Ok(workspace)
 }
 
+/// The lock file of [`lock_include_list`]. Each sync opens it.
+pub(crate) fn include_lock_path(workspace: &Path) -> PathBuf {
+    workspace.join(".alf-include.lock")
+}
+
 /// Serialize `.alf-include.json` read-modify-writes against the watch loop's
 /// prune (sync.rs) and concurrent adds. INNERMOST lock (manual §6): never
 /// acquire the per-agent sync lock while holding it.
 pub(crate) fn lock_include_list(
     workspace: &Path,
 ) -> Result<crate::commands::mcp::watch::lock::AgentLock> {
-    let path = workspace.join(".alf-include.lock");
+    let path = include_lock_path(workspace);
     crate::commands::mcp::watch::lock::acquire_blocking(&path)
         .with_context(|| format!("locking {}", path.display()))
 }

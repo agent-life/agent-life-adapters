@@ -6,9 +6,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use alf_core::{content_hash, rebuild_snapshot, AlfReader, MemoryRecord};
 use pretty_assertions::assert_eq;
@@ -1339,4 +1342,323 @@ fn the_human_output_names_the_edits() {
     let out = host.alf(&["--human", "sync"], &[]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(!text.contains("Approved edits"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// The watch loop of `alf mcp serve`
+// ---------------------------------------------------------------------------
+
+/// The fastest loop: it looks for changes each 100 ms, and asks and syncs each second.
+const FAST_LOOP: [(&str, &str); 4] = [
+    ("ALF_WATCH_TICK_MS", "100"),
+    ("ALF_WATCH_QUIESCE_MS", "100"),
+    ("ALF_WATCH_DELTA_FLOOR_MS", "1000"),
+    ("ALF_WATCH_DEFAULT_INTERVAL_MS", "1000"),
+];
+
+/// A running `alf mcp serve`.
+struct Server<'a> {
+    host: &'a Host,
+    child: Child,
+    log: Arc<Mutex<String>>,
+}
+
+impl<'a> Server<'a> {
+    fn start(host: &'a Host) -> Self {
+        let mut command = host.command(&["mcp", "serve"], &FAST_LOOP);
+        let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let log = Arc::new(Mutex::new(String::new()));
+        let copy = log.clone();
+        thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            while let Ok(n @ 1..) = stderr.read(&mut buffer) {
+                let text = String::from_utf8_lossy(&buffer[..n]);
+                copy.lock().unwrap().push_str(&text);
+            }
+        });
+        Self { host, child, log }
+    }
+
+    /// Start the server and wait for its catch-up sync.
+    fn ready(host: &'a Host) -> Self {
+        let server = Self::start(host);
+        server.wait("the catch-up sync", |s| s.syncs() == 1);
+        host.backend.take_requests();
+        server
+    }
+
+    fn log(&self) -> String {
+        self.log.lock().unwrap().clone()
+    }
+
+    fn syncs(&self) -> usize {
+        self.log().matches("watch sync ok").count()
+    }
+
+    fn wait(&self, what: &str, done: impl Fn(&Self) -> bool) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !done(self) {
+            let runtime = self.host.runtime;
+            assert!(Instant::now() < end, "{runtime}: {what}\n{}", self.log());
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Wait until the loop asked for edits three more times. In this time it also
+    /// had the chance for each other sync.
+    fn wait_for_checks(&self) {
+        self.host.backend.take_requests();
+        let asked = std::cell::Cell::new(0);
+        self.wait("three requests for edits", |s| {
+            let requests = s.host.backend.take_requests();
+            asked.set(asked.get() + requests.iter().filter(|r| is_check(r)).count());
+            asked.get() >= 3
+        });
+    }
+
+    fn wait_for_result(&self, edit: &str) {
+        self.wait("the result of the edit", |s| {
+            s.host.backend.edit(edit).result.is_some()
+        });
+    }
+
+    /// The number of syncs since the start, when no other sync follows.
+    fn assert_syncs(&self, expected: usize) {
+        self.wait_for_checks();
+        let runtime = self.host.runtime;
+        assert_eq!(self.syncs(), expected, "{runtime}\n{}", self.log());
+        assert!(!self.log().contains("parked"), "{}", self.log());
+    }
+}
+
+impl Drop for Server<'_> {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn is_check(request: &str) -> bool {
+    request.starts_with("GET ") && request.ends_with("/edits/pending")
+}
+
+/// Run the test for each host at the same time.
+fn side_by_side(hosts: Vec<Host>, test: fn(&Host)) {
+    thread::scope(|scope| {
+        for host in hosts {
+            scope.spawn(move || test(&host));
+        }
+    });
+}
+
+/// ZeroClaw keeps its database in this mode.
+fn use_a_log(host: &Host) {
+    let mode: String = host
+        .brain_db()
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+}
+
+#[test]
+fn the_loop_applies_an_edit_with_one_sync() {
+    let mut hosts: Vec<Host> = RUNTIMES.map(Host::new).into();
+    let host = Host::unsynced("zeroclaw", &["One", "Two", "Three"]);
+    use_a_log(&host);
+    host.sync();
+    hosts.push(host);
+    side_by_side(hosts, |host| {
+        let (one, two) = (host.id("One"), host.id("Two"));
+        let server = Server::ready(host);
+        server.assert_syncs(1);
+
+        let update = host.update(&one, &host.text("One", "new"));
+        server.wait_for_result(&update);
+        assert_eq!(host.assert_applied(&update, delta(2)), one);
+        assert_eq!(host.content(&one), Some(host.text("One", "new")));
+        server.assert_syncs(2);
+        assert_eq!(host.backend.delta_count(&host.agent), 1);
+
+        // The agent writes the same file after the edit.
+        if host.runtime == "zeroclaw" {
+            host.brain_db()
+                .execute("DELETE FROM memories WHERE id = 'row-1'", [])
+                .unwrap();
+        } else {
+            let text = host.read(host.memory_file());
+            let changed = text.replace(&host.text("Two", "old"), &host.text("Two", "by the agent"));
+            assert_ne!(text, changed);
+            host.write(host.memory_file(), &changed);
+        }
+        server.wait("the change of the agent", |s| s.syncs() == 3);
+        server.assert_syncs(3);
+        assert_ne!(host.content(&two), Some(host.text("Two", "old")));
+        drop(server);
+        host.assert_quiet();
+    });
+}
+
+/// The agent has its database open, so the edit goes into the log file.
+#[test]
+fn the_loop_applies_an_edit_to_an_open_database() {
+    let host = Host::unsynced("zeroclaw", &["One", "Two"]);
+    use_a_log(&host);
+    let agent = host.brain_db();
+    let change = |id: &str| {
+        let sql = "UPDATE memories SET content = 'by the agent' WHERE id = ?1";
+        assert_eq!(agent.execute(sql, [id]).unwrap(), 1);
+    };
+    change("row-1");
+    host.sync();
+    let one = host.id("One");
+    let server = Server::ready(&host);
+    let update = host.update(&one, "One: new");
+    server.wait_for_result(&update);
+    server.assert_syncs(2);
+    assert!(host.ws().join("data/memory/brain.db-wal").exists());
+    change("row-0");
+    server.wait("the change of the agent", |s| s.syncs() == 3);
+    server.assert_syncs(3);
+    assert_eq!(host.content(&one), Some("by the agent".into()));
+}
+
+/// In both modes, SQLite makes and removes files next to the database.
+#[test]
+fn the_loop_applies_an_edit_to_a_mapped_database() {
+    for mode in ["DELETE", "WAL"] {
+        let host = Host::unsynced("generic", &["One"]);
+        let db = Connection::open(host.ws().join("facts.db")).unwrap();
+        db.pragma_update(None, "journal_mode", mode).unwrap();
+        db.execute_batch(
+            "CREATE TABLE facts (id TEXT PRIMARY KEY, body TEXT);
+             INSERT INTO facts VALUES ('a', 'Fact: old'), ('b', 'Other: old')",
+        )
+        .unwrap();
+        drop(db);
+        host.write(
+            ".alf-map.json",
+            &json!({"version": 1, "memory_sources": [{
+                "id": "facts", "glob": "facts.db", "memory_type": "semantic", "namespace": "facts",
+                "chunking": "sqlite_rows",
+                "sqlite": {"table": "facts", "id_column": "id", "content_column": "body"}
+            }]})
+            .to_string(),
+        );
+        host.sync();
+        let cloud = host.cloud();
+        let fact = cloud.iter().find(|r| r.content == "Fact: old").unwrap();
+        let server = Server::ready(&host);
+        let update = host.update(&fact.id.to_string(), "Fact: new");
+        server.wait_for_result(&update);
+        let syncs = server.log().matches("Syncing").count();
+        server.assert_syncs(syncs);
+        assert_eq!(host.result(&update).0, "applied", "{mode}");
+        assert_eq!(host.content(&fact.id.to_string()), Some("Fact: new".into()));
+    }
+}
+
+#[test]
+fn the_loop_applies_an_edit_of_the_files_of_an_agent() {
+    let host = Host::unsynced("zeroclaw", &["One"]);
+    host.write(
+        "config.toml",
+        "[memory]\nbackend = \"sqlite\"\n\n[agents.atlas]\nenabled = true\n",
+    );
+    host.write("agents/atlas/workspace/SOUL.md", "# Atlas\n\nOld.\n");
+    host.sync();
+    let server = Server::ready(&host);
+    let edit = host.add(
+        json!({"layer": "identity", "operation": "update", "target_key": "soul",
+        "content": "# Atlas\n\nNew.", "base_hash": content_hash("# Atlas\n\nOld.")}),
+    );
+    server.wait_for_result(&edit);
+    host.assert_applied(&edit, delta(2));
+    let soul = "agents/atlas/workspace/SOUL.md";
+    assert!(host.read(soul).contains("New."));
+    server.assert_syncs(2);
+    host.write(soul, "# Atlas\n\nBy the agent.\n");
+    server.wait("the change of the agent", |s| s.syncs() == 3);
+    server.assert_syncs(3);
+}
+
+/// The first sync of the server asks for the edits too.
+#[test]
+fn the_catch_up_sync_applies_an_edit() {
+    let host = Host::new("openclaw");
+    let edit = host.update(&host.id("One"), "## One\nnew");
+    let server = Server::ready(&host);
+    host.assert_applied(&edit, delta(2));
+    server.assert_syncs(1);
+}
+
+/// No edit, no curation, or an error: no sync, and the loop asks again.
+#[test]
+fn an_answer_without_edits_starts_no_sync() {
+    let host = Host::new("openclaw");
+    let one = host.id("One");
+    let server = Server::ready(&host);
+    let checked = || host.state()["last_checked_at"].as_str().map(str::to_string);
+    let before = checked();
+    server.assert_syncs(1);
+    assert_ne!(checked(), before, "the status shows the last check");
+    for curation in [Curation::UnknownRoute, Curation::Gateway] {
+        host.backend.set_curation(curation);
+        server.assert_syncs(1);
+    }
+    assert!(!server.log().contains("could not ask"), "{}", server.log());
+    for curation in [Curation::Broken, Curation::NoJson, Curation::NoAgent] {
+        host.backend.set_curation(curation);
+        server.assert_syncs(1);
+        assert!(server.log().contains("could not ask for approved edits"));
+    }
+    host.backend.set_curation(Curation::On);
+    let edit = host.update(&one, "## One\nnew");
+    server.wait_for_result(&edit);
+    server.assert_syncs(2);
+}
+
+#[test]
+fn the_loop_gets_the_edits_that_did_not_fit() {
+    let host = Host::new("openclaw");
+    host.backend.set_page(1);
+    let (one, two) = (host.id("One"), host.id("Two"));
+    let first = host.update(&one, "## One\nnew");
+    let second = host.update(&two, "## Two\nnew");
+    let server = Server::ready(&host);
+    server.wait_for_result(&second);
+    host.assert_applied(&first, delta(2));
+    host.assert_applied(&second, delta(3));
+    server.assert_syncs(2);
+}
+
+/// A service that does not answer holds up neither the loop nor the stop. The
+/// limit of the request is 30 seconds.
+#[test]
+fn a_silent_service_stops_nothing() {
+    let host = Host::new("openclaw");
+    let silent = || {
+        host.backend.set_curation(Curation::On);
+        let server = Server::ready(&host);
+        host.backend.set_curation(Curation::Silent);
+        host.backend.take_requests();
+        server.wait("a request", |s| {
+            s.host.backend.take_requests().iter().any(|r| is_check(r))
+        });
+        (server, Instant::now())
+    };
+    let limit = Duration::from_secs(20);
+
+    let (server, start) = silent();
+    host.write("MEMORY.md", "## One\nby the agent\n");
+    server.wait("the sync of the change", |s| {
+        s.log().matches("Syncing").count() == 2
+    });
+    assert!(start.elapsed() < limit);
+    drop(server);
+
+    let (mut server, start) = silent();
+    drop(server.child.stdin.take());
+    server.child.wait().unwrap();
+    assert!(start.elapsed() < limit, "{:?}", start.elapsed());
 }

@@ -54,6 +54,8 @@ struct BackendState {
     page: Option<usize>,
     /// "METHOD path" of each request.
     requests: Vec<String>,
+    /// The connections of [`Curation::Silent`].
+    open: Vec<TcpStream>,
 }
 
 /// How the service answers the routes for approved edits.
@@ -73,6 +75,8 @@ pub enum Curation {
     NoAnswer,
     /// 404 `not_found` for the agent.
     NoAgent,
+    /// The request for the edits stays open with no answer.
+    Silent,
 }
 
 /// One edit in the service.
@@ -399,6 +403,13 @@ fn handle_conn(
         body,
     };
     let response = route(&req, state, addr);
+    if req.path.ends_with("/edits/pending") {
+        let mut state = state.lock().unwrap();
+        if state.curation == Curation::Silent {
+            state.open.push(stream);
+            return Ok(());
+        }
+    }
     stream.write_all(&response)?;
     stream.flush()
 }
@@ -523,6 +534,7 @@ fn edits_route(
     };
     match state.curation {
         Curation::On => json_response(200, "OK", &route(&mut state)),
+        Curation::Silent => Vec::new(),
         Curation::NoAnswer => {
             route(&mut state);
             Vec::new()

@@ -4,7 +4,7 @@
 //! Incomplete scans are deliberately non-authoritative: they never replace a
 //! previous complete fingerprint.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use alf_core::WatchSpec;
 use sha2::{Digest, Sha256};
+
+use super::own_writes::OwnWrites;
 
 const DIGEST_BUFFER: usize = 64 * 1024;
 
@@ -41,7 +43,18 @@ struct SourceFingerprint {
     entries: Vec<FingerprintEntry>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+impl SourceFingerprint {
+    /// Whether all differences to `other` are writes of approved edits.
+    fn differs_only_by(&self, other: &Self, own: &OwnWrites) -> bool {
+        let before: HashSet<_> = self.entries.iter().collect();
+        let after: HashSet<_> = other.entries.iter().collect();
+        before
+            .symmetric_difference(&after)
+            .all(|entry| own.explains(&entry.path()))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct FingerprintEntry {
     root: PathBuf,
     relative: PathBuf,
@@ -51,7 +64,16 @@ struct FingerprintEntry {
     digest: Option<[u8; 32]>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl FingerprintEntry {
+    fn path(&self) -> PathBuf {
+        if self.relative.as_os_str().is_empty() {
+            return self.root.clone(); // `join("")` would add a separator
+        }
+        self.root.join(&self.relative)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum EntryKind {
     Missing,
     File,
@@ -219,8 +241,9 @@ impl FingerprintCache {
 
     /// Scan sources in round-robin order until the tick deadline. Only complete
     /// scans update a baseline; incomplete scans remain visible and dirty the
-    /// source on their first transition to degraded.
-    pub(super) fn rescan(&mut self, budget: RescanBudget) -> Vec<String> {
+    /// source on their first transition to degraded. The writes of approved edits
+    /// (`own`) go into the baseline and dirty nothing.
+    pub(super) fn rescan(&mut self, budget: RescanBudget, own: &OwnWrites) -> Vec<String> {
         let source_ids: Vec<String> = self.definitions.keys().cloned().collect();
         if source_ids.is_empty() {
             return Vec::new();
@@ -249,8 +272,10 @@ impl FingerprintCache {
                     let recovered = self.degraded.remove(source).is_some();
                     match self.complete.get(source) {
                         Some(previous) if previous != &fingerprint => {
+                            if !previous.differs_only_by(&fingerprint, own) {
+                                changed.push(source.clone());
+                            }
                             self.complete.insert(source.clone(), fingerprint);
-                            changed.push(source.clone());
                         }
                         Some(_) => {}
                         None => {
@@ -519,7 +544,7 @@ mod tests {
 
         let spec = WatchSpec::dir("memory", root.clone());
         let mut cache = FingerprintCache::new(&[spec]);
-        assert!(cache.rescan(budget(100)).is_empty());
+        assert!(cache.rescan(budget(100), &OwnWrites::default()).is_empty());
 
         fs::write(&nested, "second").unwrap();
         fs::File::open(&root)
@@ -527,7 +552,10 @@ mod tests {
             .set_times(fs::FileTimes::new().set_modified(root_time))
             .unwrap();
 
-        assert_eq!(cache.rescan(budget(100)), vec!["memory"]);
+        assert_eq!(
+            cache.rescan(budget(100), &OwnWrites::default()),
+            vec!["memory"]
+        );
     }
 
     #[test]
@@ -539,7 +567,7 @@ mod tests {
 
         let spec = WatchSpec::file("note", file.clone());
         let mut cache = FingerprintCache::new(&[spec]);
-        assert!(cache.rescan(budget(10)).is_empty());
+        assert!(cache.rescan(budget(10), &OwnWrites::default()).is_empty());
 
         fs::write(&file, "other").unwrap();
         fs::File::open(&file)
@@ -547,7 +575,10 @@ mod tests {
             .set_times(fs::FileTimes::new().set_modified(file_time))
             .unwrap();
 
-        assert_eq!(cache.rescan(budget(10)), vec!["note"]);
+        assert_eq!(
+            cache.rescan(budget(10), &OwnWrites::default()),
+            vec!["note"]
+        );
     }
 
     #[test]
@@ -560,10 +591,10 @@ mod tests {
 
         let spec = WatchSpec::dir("memory", root.clone()).excluding([root.join(".git")]);
         let mut cache = FingerprintCache::new(&[spec]);
-        assert!(cache.rescan(budget(100)).is_empty());
+        assert!(cache.rescan(budget(100), &OwnWrites::default()).is_empty());
 
         fs::write(&excluded, "second").unwrap();
-        assert!(cache.rescan(budget(100)).is_empty());
+        assert!(cache.rescan(budget(100), &OwnWrites::default()).is_empty());
     }
 
     #[test]
@@ -575,16 +606,16 @@ mod tests {
 
         let spec = WatchSpec::dir("workspace", root.clone()).excluding([excluded.clone()]);
         let mut cache = FingerprintCache::new(&[spec]);
-        assert!(cache.rescan(budget(100)).is_empty());
+        assert!(cache.rescan(budget(100), &OwnWrites::default()).is_empty());
 
         fs::write(&excluded, "created").unwrap();
         assert!(
-            cache.rescan(budget(100)).is_empty(),
+            cache.rescan(budget(100), &OwnWrites::default()).is_empty(),
             "excluded creation must not leak through the parent directory mtime"
         );
         fs::remove_file(&excluded).unwrap();
         assert!(
-            cache.rescan(budget(100)).is_empty(),
+            cache.rescan(budget(100), &OwnWrites::default()).is_empty(),
             "excluded removal must not leak through the parent directory mtime"
         );
     }
@@ -600,10 +631,16 @@ mod tests {
 
         let spec = WatchSpec::dir("memory", root);
         let mut cache = FingerprintCache::new(&[spec]);
-        assert_eq!(cache.rescan(budget(2)), vec!["memory"]);
+        assert_eq!(
+            cache.rescan(budget(2), &OwnWrites::default()),
+            vec!["memory"]
+        );
         assert_eq!(cache.degraded_sources().len(), 1);
 
-        assert_eq!(cache.rescan(budget(100)), vec!["memory"]);
+        assert_eq!(
+            cache.rescan(budget(100), &OwnWrites::default()),
+            vec!["memory"]
+        );
         assert!(cache.degraded_sources().is_empty());
     }
 
@@ -617,19 +654,31 @@ mod tests {
 
         let spec = WatchSpec::dir("memory", root);
         let mut cache = FingerprintCache::new(&[spec]);
-        assert!(cache.rescan(budget(100)).is_empty());
+        assert!(cache.rescan(budget(100), &OwnWrites::default()).is_empty());
 
         fs::write(nested.join("two.md"), "two").unwrap();
-        assert_eq!(cache.rescan(budget(100)), vec!["memory"], "nested create");
+        assert_eq!(
+            cache.rescan(budget(100), &OwnWrites::default()),
+            vec!["memory"],
+            "nested create"
+        );
 
         fs::rename(nested.join("two.md"), nested.join("three.md")).unwrap();
-        assert_eq!(cache.rescan(budget(100)), vec!["memory"], "nested rename");
+        assert_eq!(
+            cache.rescan(budget(100), &OwnWrites::default()),
+            vec!["memory"],
+            "nested rename"
+        );
 
         fs::remove_file(nested.join("three.md")).unwrap();
-        assert_eq!(cache.rescan(budget(100)), vec!["memory"], "nested delete");
+        assert_eq!(
+            cache.rescan(budget(100), &OwnWrites::default()),
+            vec!["memory"],
+            "nested delete"
+        );
 
         assert!(
-            cache.rescan(budget(100)).is_empty(),
+            cache.rescan(budget(100), &OwnWrites::default()).is_empty(),
             "a settled tree stays clean"
         );
     }
@@ -649,7 +698,7 @@ mod tests {
 
         let spec = WatchSpec::dir("memory", link);
         let mut cache = FingerprintCache::new(&[spec]);
-        assert!(cache.rescan(budget(100)).is_empty());
+        assert!(cache.rescan(budget(100), &OwnWrites::default()).is_empty());
         assert!(
             cache.degraded_sources().is_empty(),
             "a symlinked root must be scanned, not degraded"
@@ -657,7 +706,7 @@ mod tests {
 
         fs::write(&nested, "second").unwrap();
         assert_eq!(
-            cache.rescan(budget(100)),
+            cache.rescan(budget(100), &OwnWrites::default()),
             vec!["memory"],
             "an edit behind a symlinked root must not read as clean"
         );
@@ -674,7 +723,7 @@ mod tests {
 
         let spec = WatchSpec::dir("memory", link);
         let mut cache = FingerprintCache::new(&[spec]);
-        assert!(cache.rescan(budget(10)).is_empty());
+        assert!(cache.rescan(budget(10), &OwnWrites::default()).is_empty());
         assert!(cache.degraded_sources().is_empty());
     }
 
@@ -709,17 +758,23 @@ mod tests {
         let mut cache = FingerprintCache::new(&[spec]);
 
         // The transition into degraded dirties once...
-        assert_eq!(cache.rescan(budget(2)), vec!["memory"]);
+        assert_eq!(
+            cache.rescan(budget(2), &OwnWrites::default()),
+            vec!["memory"]
+        );
         // ...then it stays quiet for a bounded run of scans...
         for scan in 1..DEGRADED_REDIRTY_SCANS {
             assert!(
-                cache.rescan(budget(2)).is_empty(),
+                cache.rescan(budget(2), &OwnWrites::default()).is_empty(),
                 "scan {scan} must not re-dirty before the cadence elapses"
             );
         }
         // ...and re-dirties, so a tree that can never complete is never
         // silently dropped from the backstop.
-        assert_eq!(cache.rescan(budget(2)), vec!["memory"]);
+        assert_eq!(
+            cache.rescan(budget(2), &OwnWrites::default()),
+            vec!["memory"]
+        );
         assert_eq!(cache.degraded_sources().len(), 1);
     }
 }

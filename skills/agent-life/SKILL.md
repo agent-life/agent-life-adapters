@@ -362,7 +362,7 @@ All data is encrypted at rest on agent-life.ai (AES-256 via AWS KMS, per-tenant 
 
 ### Access
 
-Only the authenticated user (API key holder) can read or delete their data. There is no shared access, no analytics on user data, and no third-party data sharing.
+The members of your account can read, edit and delete the data of its agents. An API key has only the rights that you give it. There is no other access, no analytics on user data, and no third-party data sharing.
 
 ### Retention and deletion
 

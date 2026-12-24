@@ -1,0 +1,80 @@
+{
+  "description": "Test vectors for the content hash rule in Section 6.5.1 of the ALF specification.",
+  "vectors": [
+    {
+      "name": "empty",
+      "text": "",
+      "hash": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "plain",
+      "text": "Prefers short answers.",
+      "hash": "sha256:cb2f059f0d4113a15d0e03b02bb33807a947f633187062ba59dd2967220d28ee"
+    },
+    {
+      "name": "trailing blanks",
+      "text": "Prefers short answers.  \n\n",
+      "hash": "sha256:cb2f059f0d4113a15d0e03b02bb33807a947f633187062ba59dd2967220d28ee"
+    },
+    {
+      "name": "two lines",
+      "text": "Line one\nLine two\n",
+      "hash": "sha256:6991ce0a6fcde71f7e4c492b1746e1f04727fe3b124691803aab99fccdb4d8c6"
+    },
+    {
+      "name": "non-ASCII and CRLF",
+      "text": "Caf\u00e9 \u2615\t\r\n",
+      "hash": "sha256:0c3eecb944c2e450fd5306f55518b2c6bc0bd710732cf11c2baf282f95d594d4"
+    },
+    {
+      "name": "no-break space at end",
+      "text": "text\u00a0",
+      "hash": "sha256:982d9e3eb996f559e633f4d194def3761d909f5a3b647d1a851fead67c32c9d1"
+    },
+    {
+      "name": "leading space kept",
+      "text": "  indented",
+      "hash": "sha256:b0c5a6eb3fbf8d9d44c185b3edc2371e54d628a2d10d61c77b88d8b62c1f66d9"
+    },
+    {
+      "name": "section",
+      "text": "## Deploys\nShip on Tuesdays.",
+      "hash": "sha256:07a571feb939f18eb334e724a880d369d0ca12ef6f01941b44adb58ae443cdb1"
+    },
+    {
+      "name": "only white space",
+      "text": " \t\r\n",
+      "hash": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "next line (U+0085) at end",
+      "text": "text\u0085",
+      "hash": "sha256:982d9e3eb996f559e633f4d194def3761d909f5a3b647d1a851fead67c32c9d1"
+    },
+    {
+      "name": "every White_Space character at end",
+      "text": "text\t\n\u000b\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000",
+      "hash": "sha256:982d9e3eb996f559e633f4d194def3761d909f5a3b647d1a851fead67c32c9d1"
+    },
+    {
+      "name": "zero width space (U+200B) at end kept",
+      "text": "text\u200b",
+      "hash": "sha256:752cb60cb9c37d4dd54577b55d3411a5f1bd0e0115031f68c5b330ab21e19966"
+    },
+    {
+      "name": "byte order mark (U+FEFF) at end kept",
+      "text": "text\ufeff",
+      "hash": "sha256:66737fb541fd92261dc27416de441ba2b7494258ce690ea0d3263e22d2234a52"
+    },
+    {
+      "name": "file separator (U+001C) at end kept",
+      "text": "text\u001c",
+      "hash": "sha256:72b59f9bac9e1ffbeffd3235a5cd09ee00e718b784c39e908a2a4b9385bde8f0"
+    },
+    {
+      "name": "white space before a kept character",
+      "text": "text \u200b\n",
+      "hash": "sha256:2df3615ccc6dc27fc4cfcf2444858d88fc381f89936630fe4080f0378b053c22"
+    }
+  ]
+}

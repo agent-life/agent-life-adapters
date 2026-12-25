@@ -2085,6 +2085,61 @@ fn watch_loop_auto_syncs_without_any_tool_call() {
     conv.finish();
 }
 
+/// Another account has the ID of the agent. The first sync of the loop gives it
+/// a new one, and the loop goes on with the files and the vault of the new ID.
+#[test]
+fn watch_loop_follows_a_new_agent_id() {
+    let backend = common::MockBackend::start();
+    backend.seed_foreign_agent(TOY_AGENT_ID);
+    let conv = Conversation::start_with_backend_watched_prepped(
+        &backend.url(),
+        FAST_WATCH,
+        strip_map_watch_block,
+    );
+
+    wait_until(20, "the first sync with a new ID", || {
+        let own = backend.own_agents();
+        own.iter().any(|id| backend.latest_sequence(id) == Some(1))
+    });
+    let id = backend.own_agents().remove(0);
+    assert_ne!(id, TOY_AGENT_ID);
+
+    let note = conv.workspace.path().join("memories/2026-07-05.md");
+    std::fs::write(note, "## Auto\n\nWritten after the change.\n").unwrap();
+    wait_until(20, "the touched file to sync with the new ID", || {
+        backend.delta_count(&id) >= 1
+    });
+
+    // The CLI writes this one: only the watch of the new vault folder sees it.
+    let deltas = backend.delta_count(&id);
+    let key = conv.home.path().join("key");
+    let alf = |args: &[&str]| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("alf");
+        cmd.env("HOME", conv.home.path()).args(args);
+        cmd.assert().success();
+    };
+    let key = key.to_str().unwrap();
+    alf(&["vault", "keygen", "--out", key]);
+    alf(&[
+        "vault",
+        "add",
+        "-r",
+        "generic",
+        "--vault-key-file",
+        key,
+        "--service",
+        "email",
+        "--label",
+        "me",
+        "--secret",
+        "hunter2",
+    ]);
+    wait_until(20, "the credential to sync with the new ID", || {
+        backend.delta_count(&id) > deltas
+    });
+    conv.finish();
+}
+
 /// E3 fork: a cloud agent that already exists parks the loop with
 /// `sync_first_sync_conflict` (visible in alf_status), and the documented
 /// un-park gesture `alf_watch_set {pause:false}` (manual §4.2, the MAJ-1 fix)

@@ -23,6 +23,8 @@ use serde_json::{json, Value};
 /// One agent's cloud state.
 #[derive(Default)]
 struct AgentRecord {
+    /// The agent belongs to another account.
+    foreign: bool,
     name: String,
     source_runtime: String,
     created_at: String,
@@ -38,6 +40,7 @@ struct BackendState {
     agents: HashMap<String, AgentRecord>,
     auth_rejected: bool,
     fail_next_snapshot_upload: bool,
+    fail_agent_reads: bool,
     /// First-sync registrations refused with 409 `exists` — the observable for
     /// "the watch loop attempted another sync" in the fork park/un-park test.
     register_conflicts: u64,
@@ -186,6 +189,25 @@ impl MockBackend {
                 ..Default::default()
             },
         );
+    }
+
+    /// Another account has an agent with this ID.
+    pub fn seed_foreign_agent(&self, agent_id: &str) {
+        self.seed_agent(agent_id, "workspace");
+        let mut state = self.state.lock().unwrap();
+        state.agents.get_mut(agent_id).unwrap().foreign = true;
+    }
+
+    /// Answer 500 when the client reads an agent.
+    pub fn fail_agent_reads(&self) {
+        self.state.lock().unwrap().fail_agent_reads = true;
+    }
+
+    /// The IDs of the agents of this account.
+    pub fn own_agents(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let own = state.agents.iter().filter(|(_, agent)| !agent.foreign);
+        own.map(|(id, _)| id.clone()).collect()
     }
 
     /// How many registrations were refused with 409 `exists` so far.
@@ -472,6 +494,10 @@ fn route(req: &Request, state: &Arc<Mutex<BackendState>>, addr: SocketAddr) -> V
     let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();
     match (req.method.as_str(), segments.as_slice()) {
         ("POST", ["agents"]) => register_agent(req, state),
+        ("GET", ["agents"]) => list_agents(state),
+        ("GET", ["agents", _]) if state.lock().unwrap().fail_agent_reads => {
+            json_response(500, "Error", &json!({"error": "internal"}))
+        }
         ("GET", ["agents", id]) => get_agent(id, state),
         ("PUT", ["agents", id, "snapshot"]) => put_snapshot(id, req, state),
         ("POST", ["agents", id, "deltas"]) => post_delta(id, req, state),
@@ -498,7 +524,8 @@ fn register_agent(req: &Request, state: &Arc<Mutex<BackendState>>) -> Vec<u8> {
         .unwrap_or_default()
         .to_string();
     let mut st = state.lock().unwrap();
-    if st.agents.contains_key(&id) {
+    let name_in_use = st.agents.values().any(|a| !a.foreign && a.name == name);
+    if st.agents.contains_key(&id) || name_in_use {
         st.register_conflicts += 1;
         return json_response(409, "Conflict", &json!({"error": "exists"}));
     }
@@ -520,6 +547,13 @@ fn register_agent(req: &Request, state: &Arc<Mutex<BackendState>>) -> Vec<u8> {
             "created_at": "2026-01-01T00:00:00Z", "latest_sequence": 0
         }),
     )
+}
+
+fn list_agents(state: &Arc<Mutex<BackendState>>) -> Vec<u8> {
+    let st = state.lock().unwrap();
+    let own = st.agents.iter().filter(|(_, agent)| !agent.foreign);
+    let agents: Vec<Value> = own.map(|(id, agent)| agent_json(id, agent)).collect();
+    json_response(200, "OK", &json!({ "agents": agents }))
 }
 
 /// Answer a request about edits as [`Curation`] says.
@@ -649,17 +683,17 @@ fn check_result(
 
 fn get_agent(id: &str, state: &Arc<Mutex<BackendState>>) -> Vec<u8> {
     let st = state.lock().unwrap();
-    match st.agents.get(id) {
+    match st.agents.get(id).filter(|agent| !agent.foreign) {
         None => json_response(404, "Not Found", &json!({"error": "no agent"})),
-        Some(a) => json_response(
-            200,
-            "OK",
-            &json!({
-                "id": id, "name": a.name, "source_runtime": a.source_runtime,
-                "created_at": a.created_at, "latest_sequence": a.latest_sequence
-            }),
-        ),
+        Some(a) => json_response(200, "OK", &agent_json(id, a)),
     }
+}
+
+fn agent_json(id: &str, a: &AgentRecord) -> Value {
+    json!({
+        "id": id, "name": a.name, "source_runtime": a.source_runtime,
+        "created_at": a.created_at, "latest_sequence": a.latest_sequence
+    })
 }
 
 fn put_snapshot(id: &str, req: &Request, state: &Arc<Mutex<BackendState>>) -> Vec<u8> {

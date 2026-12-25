@@ -1,3 +1,12 @@
+## [1.3.2] - 2026-12-25
+
+### Fixed
+
+- **Session notes of ZeroClaw are read only.** The memory tool of ZeroClaw saves session notes with
+  the category `daily`. `alf` gave them the type semantic, so a person could edit or delete them in
+  the web app. They now have the type episodic, as each other log. The first sync with this version
+  sends these notes again with the new type.
+
 ## [1.3.1] - 2026-12-24
 
 ### Fixed

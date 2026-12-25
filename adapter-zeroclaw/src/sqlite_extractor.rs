@@ -288,6 +288,8 @@ pub(crate) fn classify_category(category: &str) -> MemoryType {
         "episodic" => MemoryType::Episodic,
         "procedure" => MemoryType::Procedural,
         "conversation" => MemoryType::Episodic,
+        // The session notes of the memory tool.
+        "daily" => MemoryType::Episodic,
         "credentials" => MemoryType::Semantic,
         _ => MemoryType::Semantic,
     }

@@ -4,7 +4,7 @@
 > Agent-optimized: every command documents its JSON output schema,
 > error codes, and common workflows.
 >
-> Version: 1.3.1 | Updated: 2026-12-24
+> Version: 1.3.2 | Updated: 2026-12-25
 > HTML: <https://agent-life.ai/docs/cli>
 > Markdown: <https://agent-life.ai/docs/cli.md>
 
@@ -143,7 +143,7 @@ The `workspace.source` field in the output reports which method was used: `"flag
 
     {
       "ok": true,
-      "version": "1.3.1",
+      "version": "1.3.2",
       "runtime": "openclaw",
       "ready_to_sync": true,
       "workspace": {
@@ -567,7 +567,7 @@ An edit changes only its target. All other text of the file and all other rows o
 | New record | A row in `brain.db` with the category `core`. For an agent with the Markdown backend, a section at the end of the `MEMORY.md` in its folder, which must exist. |
 | Identity | `SOUL.md`, `IDENTITY.md`, `AGENTS.md`: in the folder of the agent, else in the install folder |
 | User profile | `USER.md`, in the same folders |
-| Memory with the category `episodic` or `conversation`, daily file, session file | Nothing: read-only |
+| Memory with the category `episodic`, `conversation` or `daily`, daily file, session file | Nothing: read-only |
 | Private memory of one person | Nothing: read-only, and not in the backup |
 | Identity in the AIEOS format | Nothing. Change it in the AIEOS file. |
 

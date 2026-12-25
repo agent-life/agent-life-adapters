@@ -108,10 +108,11 @@ impl Install {
         for (id, key, content, category, agent) in [
             (uuid(1), "deploy", "ships on zebra days", "core", "id-a"),
             (uuid(2), "steps", "run the walrus test", "procedure", "id-a"),
-            ("text-id".into(), "log", "a daily note", "daily", "id-a"),
+            ("text-id".into(), "team", "a shared note", "team", "id-a"),
             (uuid(4), "user_msg_1", "hello", "conversation", "id-a"),
             (uuid(5), "event", "met Sam", "episodic", "id-a"),
             (uuid(6), "deploy", "ships on zebra days", "core", "id-b"),
+            (uuid(7), "log", "tested unit 7", "daily", "id-a"),
         ] {
             db.execute(
                 "INSERT INTO memories (id, key, content, category, embedding, created_at, \
@@ -347,7 +348,7 @@ fn rows() {
         assert_eq!(install.search("zebra").len(), 2);
 
         // A native ID that is no UUID: the record ID of the export is a hash.
-        for (index, old) in [(0, "ships on zebra days"), (2, "a daily note")] {
+        for (index, old) in [(0, "ships on zebra days"), (2, "a shared note")] {
             let new = format!("ships on\nheron days {index} \n");
             let record = exported.with(old);
             let (key, hash) = install.applies("a", update(record, &new), DB);
@@ -507,6 +508,7 @@ fn rows_that_alf_does_not_change() {
     for (content, part) in [
         ("hello", "category `conversation`"),
         ("met Sam", "category `episodic`"),
+        ("tested unit 7", "category `daily`"),
         ("of Sam", "private to one person"),
     ] {
         install.refuses("a", update(exported.with(content), "new"), part);
@@ -518,7 +520,7 @@ fn rows_that_alf_does_not_change() {
     install.applies("a", delete(replaced), DB);
 
     // Such a row is not the curated copy of its text.
-    for content in ["hello", "met Sam", "of Sam"] {
+    for content in ["hello", "met Sam", "tested unit 7", "of Sam"] {
         let new = create(content);
         let (key, _) = install.applies("a", new.clone(), DB);
         assert_eq!(key, new.id.to_string());

@@ -4,7 +4,7 @@
 > Agent-optimized: every command documents its JSON output schema,
 > error codes, and common workflows.
 >
-> Version: 1.3.2 | Updated: 2026-12-25
+> Version: 1.3.3 | Updated: 2026-12-26
 > HTML: <https://agent-life.ai/docs/cli>
 > Markdown: <https://agent-life.ai/docs/cli.md>
 
@@ -143,7 +143,7 @@ The `workspace.source` field in the output reports which method was used: `"flag
 
     {
       "ok": true,
-      "version": "1.3.2",
+      "version": "1.3.3",
       "runtime": "openclaw",
       "ready_to_sync": true,
       "workspace": {
@@ -622,7 +622,7 @@ When a first sync (no local state) is attempted but `register_agent` returns 409
 
     {
       "ok": false,
-      "error": "Agent a1b2c3d4-... already exists in the cloud (latest_sequence = 7), but no local sync state was found at ~/.alf/state/. Refusing to upload as first sync to avoid overwriting cloud history. Either run `alf restore -r openclaw -w <workspace> --agent a1b2c3d4-...` first to hydrate state, or pass --force-first-sync to overwrite the cloud agent with the current workspace. See docs/how_alf_syncs.md (case E3).",
+      "error": "Agent a1b2c3d4-... already exists in the cloud (latest_sequence = 7), but no local sync state was found at ~/.alf/state/. Refusing to upload as first sync to avoid overwriting cloud history. Either run `alf restore -r openclaw -w <workspace> --agent a1b2c3d4-...` first to hydrate state, or pass --force-first-sync to overwrite the cloud agent with the current workspace. If this is a different agent, it needs an ID of its own. See docs/how_alf_syncs.md (case E3).",
       "hint": "See docs/how_alf_syncs.md (case E3) before using --force-first-sync."
     }
 

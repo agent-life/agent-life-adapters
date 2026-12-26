@@ -1,3 +1,14 @@
+## [1.3.3] - 2026-12-26
+
+### Fixed
+
+- **Two accounts with the same workspace path can both sync.** The ID of a new agent comes from its
+  workspace path, and the service takes each ID one time for all accounts. The second account could
+  not sync, and the error said that the name was in use. `alf sync` now gives such an agent a random
+  ID on its first sync. Agents that synced before keep their ID.
+- **A name conflict and an ID conflict have their own messages.** The message about an agent that
+  already exists also says what to do when it is a different agent.
+
 ## [1.3.2] - 2026-12-25
 
 ### Fixed

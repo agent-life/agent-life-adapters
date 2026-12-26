@@ -779,7 +779,7 @@ pub async fn run_loop(
 
     // Resolve what to watch. A failure here (no workspace, unknown runtime) means
     // the loop cannot run; log and exit — `alf_status` still answers.
-    let (workspace, agent_id) =
+    let (workspace, mut agent_id) =
         match resolve_loop_context(&runtime, workspace_flag.as_deref(), agent.as_deref()) {
             Ok(ctx) => ctx,
             Err(e) => {
@@ -789,7 +789,7 @@ pub async fn run_loop(
                 return;
             }
         };
-    let lock_file = match lock_path(agent_id) {
+    let mut lock_file = match lock_path(agent_id) {
         Ok(p) => p,
         Err(e) => {
             let reason = format!("watch loop not started: {e:#}");
@@ -966,8 +966,10 @@ pub async fn run_loop(
                     &registrations,
                     &fingerprints,
                 );
-                if let Some(wrote) = run_due(&handle, &runtime, workspace_flag.as_deref(), agent.as_deref(), agent_id, &lock_file, &sync_lock).await {
+                if let Some(synced) = run_due(&handle, &runtime, workspace_flag.as_deref(), agent.as_deref(), agent_id, &lock_file, &sync_lock).await {
+                    let (wrote, synced_id) = synced;
                     own = wrote;
+                    follow_agent_id(&handle, synced_id, &mut agent_id, &mut lock_file);
                 }
             }
         }
@@ -1101,7 +1103,7 @@ async fn run_due(
     agent_id: uuid::Uuid,
     lock_file: &Path,
     sync_lock: &tokio::sync::Mutex<()>,
-) -> Option<OwnWrites> {
+) -> Option<(OwnWrites, uuid::Uuid)> {
     if handle.is_restoring() {
         return None; // the pause hook: never sync mid-restore
     }
@@ -1178,7 +1180,7 @@ async fn run_due(
     let now = handle.now();
     let mut e = handle.engine.lock().expect("watch engine mutex");
     match result {
-        Ok(Ok((outcome, _selected))) => {
+        Ok(Ok((outcome, selected))) => {
             e.record_result(now, Ok(()));
             if outcome.can_take_more_edits() {
                 e.more_edits_wait(now);
@@ -1187,7 +1189,7 @@ async fn run_due(
                 "alf mcp serve: watch sync ok{}",
                 if recover { " (recovered)" } else { "" }
             );
-            return Some(OwnWrites::new(outcome.wrote));
+            return Some((OwnWrites::new(outcome.wrote), selected.alf_agent_id));
         }
         Ok(Err(err)) => {
             let class = classify(&err);
@@ -1207,6 +1209,28 @@ async fn run_due(
     None
 }
 
+/// A first sync can give the agent a new ID (`crate::new_agent_id`), and with it
+/// another lock file and another vault directory.
+fn follow_agent_id(
+    handle: &WatchHandle,
+    synced_id: uuid::Uuid,
+    agent_id: &mut uuid::Uuid,
+    lock_file: &mut PathBuf,
+) {
+    if synced_id == *agent_id {
+        return;
+    }
+    let Ok(path) = lock_path(synced_id) else {
+        return;
+    };
+    *agent_id = synced_id;
+    *lock_file = path;
+    if let Some(home) = alf_core::home_dir() {
+        let _ = std::fs::create_dir_all(vault_dir(&home, synced_id));
+    }
+    handle.request_resurface();
+}
+
 /// Fallback loop when the OS watcher could not be created: rescan-only, no
 /// `notify` events. Rare (missing inotify); the timer still drives catch-up and
 /// tracked-file cadence.
@@ -1214,8 +1238,8 @@ async fn run_due(
 async fn drive_rescan_only(
     handle: std::sync::Arc<WatchHandle>,
     mut surface: Surface,
-    agent_id: uuid::Uuid,
-    lock_file: PathBuf,
+    mut agent_id: uuid::Uuid,
+    mut lock_file: PathBuf,
     runtime: String,
     workspace: PathBuf,
     workspace_flag: Option<PathBuf>,
@@ -1275,7 +1299,7 @@ async fn drive_rescan_only(
             &registrations,
             &fingerprints,
         );
-        let wrote = run_due(
+        let synced = run_due(
             &handle,
             &runtime,
             workspace_flag.as_deref(),
@@ -1285,8 +1309,9 @@ async fn drive_rescan_only(
             &sync_lock,
         )
         .await;
-        if let Some(wrote) = wrote {
+        if let Some((wrote, synced_id)) = synced {
             own = wrote;
+            follow_agent_id(&handle, synced_id, &mut agent_id, &mut lock_file);
         }
     }
 }

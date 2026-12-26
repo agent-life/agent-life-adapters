@@ -17,7 +17,7 @@
 //! both in the first-sync and delta paths.
 
 use crate::adapter;
-use crate::api_client::{ApiClient, RegisterAgentOutcome, SyncRef};
+use crate::api_client::{AgentIdInUse, ApiClient, RegisterAgentOutcome, SyncRef};
 use crate::commands::restore::{
     ensure_sync_not_during_restore, fetch_cloud_base, persist_cloud_base, pull_cloud_base,
 };
@@ -310,6 +310,7 @@ pub(crate) fn check_first_sync_safety(
              Refusing to upload as first sync to avoid overwriting cloud history. \
              Either run `alf restore -r {} -w <workspace> --agent {}` first to hydrate state, \
              or pass --force-first-sync to overwrite the cloud agent with the current workspace. \
+             If this is a different agent, it needs an ID of its own. \
              See docs/how_alf_syncs.md (case E3).",
             agent_id,
             outcome.info.latest_sequence,
@@ -524,7 +525,7 @@ pub(crate) fn run_one_agent(
 
     // Selection (and its enabled gate) runs BEFORE ApiClient::from_config so
     // selection errors are observable without an API key.
-    let selected =
+    let mut selected =
         selector::select_current_agent(&mut config, adapt.as_ref(), runtime, &install, agent)?;
     selector::require_enabled_for_sync(&selected)?;
 
@@ -535,11 +536,12 @@ pub(crate) fn run_one_agent(
     ensure_sync_not_during_restore(selected.alf_agent_id, runtime, &selected.workspace)?;
 
     let client = ApiClient::from_config(&config)?;
-    let outcome = sync_one(
+    let outcome = sync_one_with_free_id(
+        &mut config,
         &client,
         adapt.as_ref(),
         runtime,
-        &selected,
+        &mut selected,
         workspace_flag,
         recover,
         force_first_sync,
@@ -586,7 +588,7 @@ fn run_all(
     force_first_sync: bool,
     human: bool,
 ) -> Result<()> {
-    let selected = selector::select_all_enabled(config, adapt, runtime, install)?;
+    let mut selected = selector::select_all_enabled(config, adapt, runtime, install)?;
 
     // WP1 + RF-012: one migration pass for the runtime before any agent
     // exports — and before the per-agent L3 loop below, so migration's own
@@ -596,7 +598,7 @@ fn run_all(
     let client = ApiClient::from_config(config)?;
 
     let mut results = Vec::with_capacity(selected.len());
-    for sel in &selected {
+    for sel in &mut selected {
         output::progress(&format!(
             "Syncing agent '{}' ({})...",
             sel.alias, sel.alf_agent_id
@@ -609,7 +611,8 @@ fn run_all(
             std::time::Duration::from_secs(10),
         )
         .and_then(|_lock| {
-            sync_one(
+            sync_one_with_free_id(
+                config,
                 &client,
                 adapt,
                 runtime,
@@ -694,6 +697,54 @@ fn run_all(
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// [`sync_one`]. When the service holds the ID of the agent for another account,
+/// the agent gets a random ID and syncs again. Only a first sync registers, so
+/// an agent that synced from this host keeps its ID.
+#[allow(clippy::too_many_arguments)]
+fn sync_one_with_free_id(
+    config: &mut Config,
+    client: &ApiClient,
+    adapt: &dyn adapter::Adapter,
+    runtime: &str,
+    selected: &mut SelectedAgent,
+    workspace_flag: Option<&Path>,
+    recover: bool,
+    force_first_sync: bool,
+    human: bool,
+    progress: Progress,
+) -> Result<SyncOutcome> {
+    let sync = |selected: &SelectedAgent| {
+        sync_one(
+            client,
+            adapt,
+            runtime,
+            selected,
+            workspace_flag,
+            recover,
+            force_first_sync,
+            human,
+            progress,
+        )
+    };
+    let in_use = match sync(selected) {
+        Err(err) if err.is::<AgentIdInUse>() => err,
+        result => return result,
+    };
+    let new_id = Uuid::new_v4();
+    // The caller holds the lock of the old ID only.
+    let _lock = crate::commands::mcp::watch::acquire_agent_lock_timeout(
+        new_id,
+        std::time::Duration::from_secs(10),
+    )?;
+    let (workspace, _) = selector::effective_workspace(selected, workspace_flag);
+    crate::new_agent_id::assign(config, selected, &workspace, new_id)?;
+    progress.emit(&format!(
+        "  {in_use}. Agent '{}' now has the ID {new_id}.",
+        selected.alias
+    ));
+    sync(selected)
 }
 
 /// Sync one selected agent: export via the agent-aware seam, decide the mode,
@@ -1005,6 +1056,9 @@ fn is_auth_rejection(cause: &str) -> bool {
 /// HTTP 402 (subscription/agent limit) and HTTP 401/403 (bad key) get dedicated
 /// codes — both are permanent classes the watch loop must park on, not retry.
 fn wrap_registration(err: anyhow::Error) -> anyhow::Error {
+    if err.is::<AgentIdInUse>() {
+        return err; // `sync_one_with_free_id` handles it
+    }
     let cause = format!("{err:#}");
     if cause.contains("HTTP 402") {
         return CliError {

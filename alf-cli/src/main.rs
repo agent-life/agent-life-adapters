@@ -11,6 +11,7 @@ mod curation;
 mod discovery;
 mod errors;
 mod fs_private;
+mod new_agent_id;
 pub mod output;
 mod schema;
 mod selector;

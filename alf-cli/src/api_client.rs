@@ -79,6 +79,26 @@ pub struct RegisterAgentOutcome {
     pub already_existed: bool,
 }
 
+/// The service holds this agent ID for another account. IDs are unique over all
+/// accounts, and the ID of a new agent comes from its workspace path, so two
+/// hosts with the same path start with the same ID.
+#[derive(Debug)]
+pub struct AgentIdInUse(pub Uuid);
+
+impl std::fmt::Display for AgentIdInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The agent ID {} belongs to another account", self.0)
+    }
+}
+
+impl std::error::Error for AgentIdInUse {}
+
+/// Returned by GET /v1/agents.
+#[derive(Debug, Deserialize)]
+struct AgentListResponse {
+    agents: Vec<AgentInfo>,
+}
+
 /// Returned by PUT /v1/agents/:id/snapshot (direct upload).
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
@@ -328,24 +348,23 @@ impl ApiClient {
                 })
             }
             StatusCode::CONFLICT => {
-                // A 409 usually means this id is already registered (the E3
-                // guard's "already exists" path). But the service also returns
-                // 409 for a per-tenant NAME collision (`agents_tenant_name_unique`)
-                // while reporting it as "agent <id> already exists" — so confirm
-                // by id. If the id genuinely exists, it's the E3 case; if the
-                // follow-up GET 404s, the conflict was on the name, not the id.
+                // The service answers 409 in three cases: this account has the
+                // id (the E3 guard's "already exists" path), another account has
+                // the id, or this account has another agent with the name.
                 match self.get_agent(agent_id) {
                     Ok(info) => Ok(RegisterAgentOutcome {
                         info,
                         already_existed: true,
                     }),
-                    Err(_) => bail!(
-                        "registration rejected (HTTP 409) but no agent exists with id \
-                         {agent_id} — the agent NAME '{name}' is already in use by another \
-                         agent in this tenant (names must be unique). This is usually two \
-                         agents from one install resolving to the same name; give them \
-                         distinct names and re-run `alf sync`."
+                    Err(err) if !format!("{err:#}").contains("HTTP 404") => {
+                        Err(err.context("registration rejected (HTTP 409)"))
+                    }
+                    Err(_) if self.agent_name_in_use(name)? => bail!(
+                        "registration rejected (HTTP 409): the agent NAME '{name}' is \
+                         already in use by another agent in this account (names must be \
+                         unique). Give this agent a different name and re-run `alf sync`."
                     ),
+                    Err(_) => Err(AgentIdInUse(agent_id).into()),
                 }
             }
             status => {
@@ -353,6 +372,16 @@ impl ApiClient {
                 bail!("register agent failed (HTTP {}): {}", status, body)
             }
         }
+    }
+
+    /// Whether an agent of this account has the name.
+    fn agent_name_in_use(&self, name: &str) -> Result<bool> {
+        let resp = self.authed_get("/agents")?;
+        check_status(&resp, StatusCode::OK, "list agents")?;
+        let list = resp
+            .json::<AgentListResponse>()
+            .context("failed to parse agent list")?;
+        Ok(list.agents.iter().any(|a| a.name == name))
     }
 
     /// Get agent metadata.

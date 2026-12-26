@@ -918,7 +918,10 @@ fn server_vault_scope(
 /// The vault key path the server uses by default for a runtime + scope. Generic
 /// gets a dedicated `~/.alf/vault-keys/{id}.key` (vault_key.rs deliberately has
 /// no generic arm); supported runtimes reuse their existing per-runtime default.
-fn server_default_key_path(runtime: &str, scope: Option<Uuid>) -> anyhow::Result<PathBuf> {
+pub(crate) fn server_default_key_path(
+    runtime: &str,
+    scope: Option<Uuid>,
+) -> anyhow::Result<PathBuf> {
     if runtime == "generic" {
         let id = scope.ok_or_else(|| {
             anyhow::anyhow!(

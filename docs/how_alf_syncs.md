@@ -305,6 +305,16 @@ Below, every reachable combination of disk state at the time `alf sync` runs.
 - `alf sync`: would take the **first-sync branch** if invoked. **This is dangerous if there is existing cloud data for this agent.** Guard: when `register_agent` returns 409 (agent already exists), `alf sync` warns and requires `--force-first-sync` to proceed. Default is to bail.
 - Outcome after guard: correct (bails cleanly; an operator must intervene with either `alf restore` first or `--force-first-sync`).
 
+**A different agent with the same ID.** The ID of a new agent comes from its workspace path, so two hosts with the same path start with the same ID.
+
+- **Another account has the ID.** `alf sync` gives the agent a random ID and syncs. The ID changes in `.alf-agent-id` and in the `[[agents]]` row, and the vault and its key move with it. This happens only on a first sync.
+- **Your account has the ID**, for example from another host. `alf` cannot tell a new agent from a host that lost its files, so the guard above applies. To give the new agent an ID of its own, before you add credentials to its vault:
+  1. Write a new UUID to `<workspace>/.alf-agent-id`.
+  2. Remove the `[[agents]]` row of the agent from `~/.alf/config.toml`.
+  3. Run `alf check -r <runtime> -w <workspace>`, then `alf sync`.
+
+  Two agents of one account also need different names.
+
 ### E4 — Pre-`5511a15` restore on this rootfs (the failing log)
 
 This is the case behind the production failure that motivated this work.
@@ -416,6 +426,7 @@ This is the **E3 guard**. Either the agent ID was reused under a different ident
 
 - The local workspace is the truth (you really do want to overwrite the cloud): `alf sync --force-first-sync ...`.
 - The cloud is the truth: `alf restore` first, then `alf sync` normally.
+- It is a different agent: give it an ID of its own (steps in case E3).
 
 ### Symptom: `alf sync` returns 409 from `push_delta`
 

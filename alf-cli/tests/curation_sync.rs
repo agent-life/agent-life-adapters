@@ -479,6 +479,42 @@ fn a_changed_target_needs_review_and_a_missing_target_fails() {
     }
 }
 
+/// A ZeroClaw agent can delete a memory and save it again under the same key. The
+/// new row has another ID.
+#[test]
+fn a_replaced_zeroclaw_memory_needs_review() {
+    let host = Host::new("zeroclaw");
+    let update = host.update(&host.id("One"), &host.text("One", "new"));
+    let delete = host.delete(&host.id("Two"));
+    let gone = host.update(&host.id("Three"), &host.text("Three", "new"));
+    host.brain_db()
+        .execute_batch(
+            "DELETE FROM memories; \
+             INSERT INTO memories (id, key, content, created_at, updated_at, agent_id) VALUES \
+             ('new-0', 'row-0', 'One: by the agent', '2026-01-16', '2026-01-16', 'id-a'), \
+             ('new-1', 'row-1', 'Two: by the agent', '2026-01-16', '2026-01-16', 'id-a')",
+        )
+        .unwrap();
+
+    host.sync();
+
+    for (edit, name) in [(&update, "One"), (&delete, "Two")] {
+        let (state, sent) = host.result(edit);
+        assert_eq!(state, "needs_review", "{name}: {sent}");
+        // The web app finds the new record by this hash.
+        let current = content_hash(&host.text(name, "by the agent"));
+        assert_eq!(sent["current_hash"], json!(current));
+    }
+    assert_eq!(host.result(&gone).0, "failed");
+    let texts = ["One: by the agent", "Two: by the agent"];
+    assert_eq!(sorted(host.live_texts()), texts);
+    assert_eq!(
+        sorted(host.cloud().into_iter().map(|r| r.content).collect()),
+        texts
+    );
+    host.assert_quiet();
+}
+
 #[test]
 fn an_edit_of_the_identity_and_of_the_principal() {
     for runtime in RUNTIMES {

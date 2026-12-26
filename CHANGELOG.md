@@ -8,6 +8,9 @@
   ID on its first sync. Agents that synced before keep their ID.
 - **A name conflict and an ID conflict have their own messages.** The message about an agent that
   already exists also says what to do when it is a different agent.
+- **An edit of a replaced ZeroClaw memory needs review.** An agent can delete a memory and save it again
+  under the same key. A waiting edit of the old memory failed, and a waiting delete looked applied.
+  Both now get the status `needs_review`, and a person decides.
 
 ## [1.3.2] - 2026-12-25
 

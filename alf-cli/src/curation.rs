@@ -235,6 +235,16 @@ fn count_texts<'a>(records: impl Iterator<Item = &'a MemoryRecord>) -> HashMap<S
     counts
 }
 
+/// The key of a row in the `brain.db` of ZeroClaw. It is unique for each agent.
+/// When an agent deletes a memory and saves it again, the new row has another ID
+/// and the same key.
+fn zeroclaw_key(record: &MemoryRecord) -> Option<&str> {
+    let is_row =
+        record.source.runtime == "zeroclaw" && record.source.origin.as_deref() == Some("sqlite");
+    let raw = record.raw_source_format.as_ref().filter(|_| is_row)?;
+    raw["key"].as_str()
+}
+
 fn copies(counts: &HashMap<String, usize>, hash: &str) -> usize {
     counts.get(hash).copied().unwrap_or(0)
 }
@@ -418,12 +428,22 @@ impl Edits {
         // give the record another ID, because that ID comes from its text.
         let (matched_base, hints) = self.matching(&base_records, &live, &edits);
         let matched = reconcile_with_hints(&matched_base, live.clone(), &hints);
-        let live_ids: HashMap<Uuid, Uuid> = matched
+        let mut live_ids: HashMap<Uuid, Uuid> = matched
             .records
             .iter()
             .zip(&live)
             .map(|(matched, live)| (matched.id, live.id))
             .collect();
+        // The new row of a replaced ZeroClaw memory is another record for the sync.
+        // An edit of the old row must still see the new text.
+        for old in &base_records {
+            let Some(key) = zeroclaw_key(old) else {
+                continue;
+            };
+            if let Some(new) = live.iter().find(|r| zeroclaw_key(r) == Some(key)) {
+                live_ids.entry(old.id).or_insert(new.id);
+            }
+        }
 
         let (notes, others): (Vec<_>, Vec<_>) =
             edits.into_iter().partition(|e| e.note_for.is_some());
